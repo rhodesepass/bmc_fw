@@ -21,7 +21,7 @@ esp_err_t bmc_link_network_command(const char *cmd, char *response, size_t capac
 }
 static bool boot_performance;
 esp_err_t bmc_pm_boot(bool active) { boot_performance = active; return ESP_OK; }
-static unsigned ready_marks;
+static unsigned ready_marks, awake_notes;
 void bmc_recovery_mark_app_ready(void) { ready_marks++; }
 static unsigned hardware_baud = 115200;
 static esp_err_t baud_error;
@@ -50,6 +50,25 @@ void bmc_recovery_request_rescue(void) { rescue_requests++; }
 unsigned bmc_recovery_boot_attempts(void) { return 0; }
 static unsigned confirmed_boots;
 static uint64_t fake_key_age_ms;
+static unsigned charge_boots, charge_handoffs;
+void BmcDebugChargeHandoff(void) { ++charge_handoffs; }
+static esp_err_t charge_error;
+static bool external_power, previous_power, maintenance;
+bool BmcDebugChargeAllowed(void) { return !maintenance && !ota_active && !fake_in_rescue; }
+void BmcSleepRecordPowerOff(void) { previous_power = external_power; }
+bool BmcSleepChargeRequested(bool key)
+{
+    bool inserted = external_power && !previous_power;
+    previous_power = external_power;
+    return inserted || (key && external_power);
+}
+esp_err_t SplNandBootCharge(void)
+{
+    assert(mainsys && !fake_core);
+    ++charge_boots;
+    bmc_runtime_reset();
+    return charge_error;
+}
 void bmc_sleep_mark_off(bool wait_release) { (void)wait_release; }
 void bmc_sleep_mark_awake(void) {}
 void bmc_sleep_start_key_boot(void) {}
@@ -86,7 +105,7 @@ esp_err_t spl_nand_boot(bool fel)
 bool app_ota_pending(void) { return ota_active; }
 void app_ota_normal_boot(void) {}
 static uint32_t fake_pass_unread;
-void bmc_pass_note_app_awake(void) {}
+void bmc_pass_note_app_awake(void) { ++awake_notes; }
 uint32_t bmc_pass_unread_count(void) { return fake_pass_unread; }
 
 static uint32_t sequence;
@@ -106,6 +125,9 @@ static void fresh(void)
     ota_active = false;
     stop_error = hold_error = 0;
     cuts = holds = boots = 0;
+    charge_boots = 0;
+    charge_error = ESP_OK;
+    external_power = previous_power = maintenance = false;
     rescue_requests = confirmed_boots = 0;
     fake_us += 100000;
     assert(bmc_runtime_init() == ESP_OK);
@@ -514,8 +536,246 @@ static void test_wake_key(void)
     bmc_runtime_set_control(NULL);
 }
 
+static void PowerDown(void)
+{
+    transact(2, lifecycle.epoch);
+    transact(3, lifecycle.epoch);
+    advance(301);
+    advance(1);
+    assert(bmc_runtime_can_sleep() && !mainsys && fake_core);
+}
+
+static void TestChargeHeartbeat(void)
+{
+    const uint32_t heartbeat = 0x47524843u;
+    fresh();
+    transact(1, heartbeat);
+    assert(!BmcRuntimeChargePending() && !lifecycle.armed);
+    assert(BmcRuntimeBootCharge() == ESP_OK);
+    uint32_t epoch = lifecycle.epoch;
+    unsigned marks = ready_marks;
+    /* Keep the display up past the original 30 s timeout without READY. */
+    for (unsigned i = 0; i < 128; ++i) {
+        advance(230);
+        transact(1, heartbeat); // send_frame advances the other 20 ms
+        assert(!response[5] && response[4] == epoch && !(response[7] & 1));
+        assert(charge_deadline_ms == (uint64_t)(fake_us / 1000) + 30000);
+    }
+    assert(!cuts && mainsys && ready_marks == marks && boot_performance);
+    assert(bmc_runtime_backlight_pwm() == -1);
+
+    uint64_t deadline = charge_deadline_ms;
+    transact(1, 0);
+    transact(1, 65);
+    make_frame(1, heartbeat);
+    frame[512] ^= 1;
+    send_frame();
+    make_frame(1, heartbeat);
+    frame[5] = 1;
+    sign_frame();
+    send_frame();
+    assert(charge_deadline_ms == deadline && bmc_runtime_backlight_pwm() == 64);
+    advance((unsigned)(deadline - fake_us / 1000 - 1));
+    assert(!cuts && mainsys);
+    advance(1);
+    assert(cuts == 1 && !mainsys && !BmcRuntimeChargePending());
+}
+
+static void TestChargeDone(void)
+{
+    fresh();
+    bmc_runtime_set_control(runtime_control);
+    unsigned marks = ready_marks, notes = awake_notes;
+    transact(9, lifecycle.epoch);
+    assert(response[5] == 2 && !lifecycle.shutdown_at);
+    assert(BmcRuntimeBootCharge() == ESP_OK);
+    uint32_t epoch = lifecycle.epoch;
+    transact(9, epoch - 1);
+    assert(response[5] == 1 && !lifecycle.shutdown_at);
+
+    uint32_t previous = published[2];
+    const unsigned corrupt[] = {5, 511, 512}; // first and last reserved words, CRC
+    for (size_t i = 0; i < sizeof(corrupt) / sizeof(corrupt[0]); ++i) {
+        make_frame(9, epoch);
+        frame[corrupt[i]] ^= 1;
+        if (corrupt[i] != 512) sign_frame();
+        send_frame();
+        assert(published[2] == previous && !lifecycle.shutdown_at);
+    }
+    bool *blocked[] = {&maintenance, &ota_active, &fake_in_rescue, &in_fel};
+    for (size_t i = 0; i < sizeof(blocked) / sizeof(blocked[0]); ++i) {
+        *blocked[i] = true;
+        transact(9, epoch);
+        *blocked[i] = false;
+        assert(response[5] == 2 && !lifecycle.shutdown_at);
+    }
+    transact(5, epoch);
+    assert(!response[5] && fel_sequence);
+    transact(9, epoch);
+    assert(response[5] == 2 && !lifecycle.shutdown_at);
+
+    assert(BmcRuntimeBootCharge() == ESP_OK);
+    epoch = lifecycle.epoch;
+    make_frame(9, epoch);
+    receive_hook = bmc_runtime_boot_seen;
+    send_frame();
+    receive_hook = NULL;
+    assert(boot_seen && !lifecycle.shutdown_at && (!published || published[5]));
+    advance(1);
+    assert(lifecycle.epoch != epoch && BmcRuntimeChargePending());
+
+    epoch = lifecycle.epoch;
+    transact(9, epoch);
+    assert(!response[5] && response[4] == epoch && response[6] == BMC_APP_STOPPING);
+    assert(!(response[7] & 1) && !lifecycle.armed);
+    uint64_t deadline = lifecycle.shutdown_at;
+    assert(deadline == (uint64_t)(fake_us / 1000) + 300);
+    advance(100);
+    transact(9, epoch);
+    assert(!response[5] && lifecycle.shutdown_at == deadline);
+    transact(2, epoch);
+    assert(response[5] == 2 && !lifecycle.armed && lifecycle.shutdown_at == deadline);
+    assert(ready_marks == marks && awake_notes == notes);
+    advance((unsigned)(deadline - fake_us / 1000 - 1));
+    assert(!cuts && mainsys);
+    advance(1);
+    assert(cuts == 1 && !mainsys && lifecycle.state == BMC_APP_OFF);
+    bmc_runtime_set_control(NULL);
+}
+
+static void TestChargeHandoff(void)
+{
+    const char *reports[] = {"boot-screen-lit", "boot-screen-unavailable"};
+    for (unsigned i = 0; i < 2; ++i) {
+        fresh();
+        bmc_runtime_set_control(runtime_control);
+        unsigned handoffs = charge_handoffs, marks = ready_marks;
+        send_control(reports[i], lifecycle.epoch);
+        assert(!response[5] && charge_handoffs == handoffs);
+        assert(BmcRuntimeBootCharge() == ESP_OK);
+        receive_hook = bmc_runtime_boot_seen;
+        send_control(reports[i], lifecycle.epoch);
+        receive_hook = NULL;
+        assert(response[5] && charge_handoffs == handoffs && BmcRuntimeChargePending());
+        advance(1);
+
+        uint32_t epoch = lifecycle.epoch;
+        send_control(reports[i], epoch - 1);
+        assert(response[5] == 1 && BmcRuntimeChargePending() && charge_handoffs == handoffs);
+        press();
+        advance(1500);
+        transact(1, 0x47524843u);
+        uint64_t old_deadline = charge_deadline_ms;
+        advance(350); /* panel restart */
+        send_control(reports[i], epoch);
+        assert(!response[5] && charge_handoffs == handoffs + 1 && !BmcRuntimeChargePending());
+        assert(!lifecycle.charge_display && !lifecycle.armed && lifecycle.epoch == epoch);
+        advance(4000); /* same press must not trigger rescue at five seconds */
+        assert(!rescue_requests && !cuts);
+        release();
+        send_control(reports[i], epoch);
+        assert(!response[5] && charge_handoffs == handoffs + 1);
+        transact(1, 0x47524843u);
+        transact(9, epoch);
+        assert(response[5] == 2 && !lifecycle.shutdown_at && !BmcRuntimeChargePending());
+        /* Cross the old sleep deadline while still inside the normal READY window. */
+        advance((unsigned)(old_deadline - fake_us / 1000 + 1));
+        assert(mainsys && !cuts && !boots && ready_marks == marks && !lifecycle.armed);
+        transact(2, epoch);
+        assert(!response[5] && ready_marks == marks + 1 && bmc_runtime_app_ready());
+        bmc_runtime_set_control(NULL);
+    }
+}
+
+static void TestChargeBoot(void)
+{
+    fresh();
+    bmc_runtime_set_control(runtime_control);
+    external_power = true;
+    advance(1000);
+    assert(!charge_boots && !boots); // plugging into a running system
+    PowerDown();
+    advance(1000);
+    assert(!charge_boots && cuts == 1);
+    press();
+    assert(charge_boots == 1 && !key_boot_active && !boots);
+    bmc_runtime_boot_seen();
+    advance(1);
+    release();
+    assert(mainsys && !fake_core && cuts == 1 && !confirmed_boots);
+    press();
+    advance(1600); // srgnboot continues into Linux in the same epoch
+    release();
+    unsigned marks = ready_marks, notes = awake_notes;
+    send_control("boot-screen-unavailable", lifecycle.epoch);
+    assert(!response[5]);
+    transact(9, lifecycle.epoch);
+    assert(response[5] == 2 && !lifecycle.shutdown_at && !lifecycle.armed);
+    transact(2, lifecycle.epoch);
+    assert(!response[5] && ready_marks == marks + 1 && awake_notes == notes + 1);
+    transact(9, lifecycle.epoch);
+    assert(response[5] == 2 && bmc_runtime_app_ready() && !lifecycle.shutdown_at);
+    transact(1, 0x47524843u);
+    assert(lifecycle.armed && !charge_deadline_ms);
+    advance(31000);
+    assert(charge_boots == 1 && !boots && cuts == 1 && lifecycle.armed);
+    PowerDown();
+    external_power = false;
+    advance(250);
+    external_power = true;
+    advance(250);
+    assert(mainsys && charge_boots == 2 && !boots);
+    bmc_runtime_boot_seen();
+    advance(1);
+    assert(charge_deadline_ms);
+    advance(30000);
+    assert(!mainsys && !boots && cuts == 3 && !rescue_requests);
+    advance(1000);
+    assert(charge_boots == 2 && bmc_runtime_can_sleep());
+
+    fresh();
+    PowerDown();
+    external_power = maintenance = true;
+    advance(500);
+    assert(!charge_boots);
+    maintenance = false;
+    ota_active = true;
+    advance(500);
+    assert(!charge_boots);
+    ota_active = false;
+    charge_error = ESP_FAIL;
+    advance(500);
+    assert(charge_boots == 1 && !boots && !mainsys && cuts == 2);
+    advance(500);
+    assert(charge_boots == 1);
+
+    fresh();
+    assert(BmcRuntimeBootCharge() == ESP_OK && charge_deadline_ms);
+    bmc_runtime_reset(); // explicit normal reset cancels the charge timeout
+    advance(31000);
+    assert(!charge_deadline_ms && mainsys && !cuts);
+    bmc_runtime_set_control(NULL);
+}
+
 static void test_failed_cut(void)
 {
+    fresh();
+    assert(BmcRuntimeBootCharge() == ESP_OK);
+    uint32_t epoch = lifecycle.epoch;
+    unsigned marks = ready_marks, notes = awake_notes;
+    transact(9, epoch);
+    assert(!response[5] && !lifecycle.armed);
+    stop_error = ESP_FAIL;
+    advance(300);
+    assert(!cuts && !holds && mainsys && !lifecycle.shutdown_at);
+    assert(lifecycle.state == BMC_APP_STOPPING && !lifecycle.armed);
+    stop_error = ESP_OK;
+    transact(9, epoch);
+    assert(!response[5] && lifecycle.shutdown_at == (uint64_t)(fake_us / 1000) + 300);
+    assert(!lifecycle.armed && ready_marks == marks && awake_notes == notes);
+    advance(300);
+    assert(cuts == 1 && holds == 1 && !mainsys && fake_core);
+
     fresh();
     transact(2, lifecycle.epoch);
     stop_error = ESP_FAIL;
@@ -1270,6 +1530,10 @@ int main(void)
     test_protected_rescue();
     test_usb_bridge_poweroff();
     test_wake_key();
+    TestChargeHeartbeat();
+    TestChargeDone();
+    TestChargeHandoff();
+    TestChargeBoot();
     test_failed_cut();
     test_dma_and_queue();
     test_runtime_control();

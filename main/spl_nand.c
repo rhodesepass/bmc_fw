@@ -70,7 +70,10 @@ static DMA_ATTR uint8_t rx_frame[FRAME_SIZE];
 static spi_slave_transaction_t transaction;
 static volatile bool armed;
 static volatile spl_nand_stats_t stats;
-static DMA_ATTR uint8_t fel_frame[FRAME_SIZE];
+static DMA_ATTR uint8_t charge_frame[FRAME_SIZE];
+static const uint8_t *fel_frame;
+static bool charge_boot, charge_reset;
+static uint32_t charge_delta;
 static volatile bool serve_fel;
 static bool initialized;
 static int64_t first_reset_ready_us;
@@ -205,6 +208,8 @@ static void cache_quiesce(void)
 {
     portENTER_CRITICAL(&cache_lock);
     cache_enabled = false;
+    charge_boot = false;
+    charge_reset = false;
     reading_view = 0;
     active_view = 0;
     rom_window_advanced = false;
@@ -307,6 +312,9 @@ static const uint8_t *IRAM_ATTR select_page(unsigned row, bool begin)
     portENTER_CRITICAL_ISR(&cache_lock);
     selected_cache = -1;
     if (!page && begin) {
+        /* A RESET before a backup copy is still part of the same ROM scan.
+         * A watchdog reset starts over at row zero, even before APP traffic. */
+        if (!row && charge_reset) charge_boot = false;
         /* Reserve the final two ROM copies for booting without a damaged asset. */
         unsigned view = row < 6 * PAGE_COUNT && !recovery_image ? desired_view : 0;
         if (view != active_view) ++cache_epoch;
@@ -315,8 +323,19 @@ static const uint8_t *IRAM_ATTR select_page(unsigned row, bool begin)
     }
     uint32_t length = active_view ? logo_views[active_view].egon_len : image_length;
     if (cache_enabled && page * PAGE_SIZE < length) {
-        if (active_view && !page) {
-            frame = logo_heads[active_view - 1];
+        if (!page) {
+            /* Cache slot 0 is pinned for the whole session. */
+            frame = active_view ? logo_heads[active_view - 1] : cache_frames[0];
+            if (charge_boot) {
+                /* Only these three words vary between stock and Logo headers.
+                 * The BI01 slot and checksum delta are ready before SPI arm. */
+                const uint32_t *normal = (const uint32_t *)(frame + HEADER_SIZE);
+                uint32_t *head = (uint32_t *)(charge_frame + HEADER_SIZE);
+                head[12 / 4] = normal[12 / 4] + charge_delta;
+                head[16 / 4] = normal[16 / 4];
+                head[0x3c / 4] = normal[0x3c / 4];
+                frame = charge_frame;
+            }
         } else {
             uint32_t tag = page_tag(page, active_view);
             for (unsigned i = 0; i < CACHE_COUNT; ++i)
@@ -352,6 +371,7 @@ static void IRAM_ATTR prime_next_rom(void)
 {
     bool notify = false;
     portENTER_CRITICAL_ISR(&cache_lock);
+    charge_boot = false;
     if (cache_enabled && rom_window_advanced) {
         /* The last completed scan can leave the cache at the end of the
          * previous image. Rewind in idle/app time, before a watchdog reset. */
@@ -427,7 +447,12 @@ static void IRAM_ATTR transaction_done(spi_slave_transaction_t *trans)
         goto rearm;
     }
     /* The APP can reset itself without going through our GPIO reset path. */
-    if (trans->trans_len == 8) bmc_runtime_boot_seen();
+    if (trans->trans_len == 8) {
+        portENTER_CRITICAL_ISR(&cache_lock);
+        charge_reset = charge_boot && stats.page_reads;
+        portEXIT_CRITICAL_ISR(&cache_lock);
+        bmc_runtime_boot_seen();
+    }
     const uint8_t *file_next;
     if (bmc_files_spi_done(rx_frame, trans->trans_len, &file_next)) {
         unselect_page();
@@ -496,8 +521,6 @@ esp_err_t spl_nand_prepare(void)
     empty_frame[2] = 0;
     memcpy(busy_frame, empty_frame, sizeof(busy_frame));
     busy_frame[2] = 1;
-    memcpy(fel_frame, empty_frame, FRAME_SIZE);
-    memcpy(fel_frame + HEADER_SIZE, fel_spl_image, sizeof(fel_spl_image));
 #if CONFIG_BMC_FAST_SPI_SLAVE
     err = fast_spi_slave_init(rx_frame, fast_transaction_done, NULL);
 #else
@@ -548,10 +571,23 @@ static void reset_trace(void)
     if (discard) heap_caps_free(discard);
 }
 
-static esp_err_t boot_image(bool fel, bool recovery)
+static void PrepareFelFrame(void)
+{
+    /* The cache is quiescent. The non-fast passive path can still have one
+     * queued DMA transaction, so borrow a different page until the next boot. */
+    uint8_t *frame = transaction.tx_buffer == cache_frames[0] ? cache_frames[1] : cache_frames[0];
+    memcpy(frame, empty_frame, FRAME_SIZE);
+    memcpy(frame + HEADER_SIZE, fel_spl_image, sizeof(fel_spl_image));
+    fel_frame = frame;
+}
+
+typedef enum { BOOT_NORMAL, BOOT_FEL, BOOT_RECOVERY, BOOT_CHARGE } boot_mode_t;
+
+static esp_err_t BootImage(boot_mode_t mode)
 {
     if (!initialized)
         return ESP_ERR_INVALID_STATE;
+    bool fel = mode == BOOT_FEL, recovery = mode == BOOT_RECOVERY;
     ESP_RETURN_ON_ERROR(spl_nand_hold(), TAG, "hold reset");
     /* On the first boot RESET has stayed low throughout SPI and BLE setup. */
     bool reset_ready = !fel && !recovery && first_reset_ready_us &&
@@ -563,14 +599,24 @@ static esp_err_t boot_image(bool fel, bool recovery)
 #else
     ESP_RETURN_ON_ERROR(spi_slave_queue_reset(SPI2_HOST), TAG, "reset SPI queue");
 #endif
-    if (!fel) {
+    if (fel) {
+        PrepareFelFrame();
+    } else {
         image_error = load_frames(recovery);
         if (image_error != ESP_OK) return image_error;
+        if (mode == BOOT_CHARGE) {
+            uint32_t sum;
+            memcpy(charge_frame, cache_frames[0], FRAME_SIZE);
+            char *text = (char *)charge_frame + HEADER_SIZE + BOOTINFO_OFFSET;
+            ESP_RETURN_ON_ERROR(BootinfoBuildCharge(text, &sum), TAG, "charge bootinfo");
+            charge_delta = sum - bootinfo_sum;
+        }
     }
     app_ota_spi_reset();
     serve_fel = fel;
     portENTER_CRITICAL(&cache_lock);
     selected_cache = -1;
+    charge_boot = mode == BOOT_CHARGE;
     cache_enabled = !fel;
     portEXIT_CRITICAL(&cache_lock);
     stats = (spl_nand_stats_t){0};
@@ -603,7 +649,12 @@ bool spl_nand_is_fel(void)
 
 esp_err_t spl_nand_boot(bool fel)
 {
-    return boot_image(fel, false);
+    return BootImage(fel ? BOOT_FEL : BOOT_NORMAL);
+}
+
+esp_err_t SplNandBootCharge(void)
+{
+    return BootImage(BOOT_CHARGE);
 }
 
 esp_err_t spl_nand_start(void)
@@ -649,6 +700,8 @@ esp_err_t spl_nand_arm_fel_passive(void)
     cache_quiesce();
 #if CONFIG_BMC_FAST_SPI_SLAVE
     ESP_RETURN_ON_ERROR(fast_spi_slave_pause(), TAG, "disable boot NAND");
+#else
+    if (!serve_fel) PrepareFelFrame();
 #endif
     serve_fel = true;
     return ESP_OK;
@@ -698,7 +751,7 @@ esp_err_t spl_nand_boot_recovery_info(const char *reason, unsigned boot_attempts
                    ble_id && *ble_id ? ble_id : "-",
                    ble_default_name && *ble_default_name ? ble_default_name : "EPASS-BMC",
                    ble_has_alias ? 1 : 0);
-    return boot_image(false, true);
+    return BootImage(BOOT_RECOVERY);
 }
 
 esp_err_t spl_nand_boot_recovery(void)

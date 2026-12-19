@@ -34,6 +34,8 @@
 #define FRAME_SIZE 2052
 #define CONTROL_REPLY_SIZE 1024
 #define MAGIC 0x31434d42u
+#define CHARGE_HEARTBEAT 0x47524843u /* GET word 4, "CHRG" on the wire */
+#define CHARGE_TIMEOUT_MS 30000u
 
 static const char *TAG = "bmc_runtime";
 static struct bmc_lifecycle lifecycle;
@@ -52,6 +54,7 @@ static bool key_raw, key_stable;
 static unsigned key_edges;
 static uint64_t key_changed;
 static bool key_boot_active;
+static uint64_t charge_deadline_ms, next_cable_check_ms;
 static int64_t key_boot_pressed_at;
 static enum { KEY_BOOT_WAIT_SCREEN, KEY_BOOT_SCREEN_LIT, KEY_BOOT_NO_SPLASH } key_boot_screen;
 static bool rescue_tracking, rescue_key_released, rescue_key_pressed;
@@ -199,6 +202,7 @@ static int battery_tte(const bat_gauge_snapshot_t *snapshot, bool valid)
 
 void bmc_runtime_reset(void)
 {
+    charge_deadline_ms = 0;
     /* A lost commit/rollback reply can force a D1 watchdog restart. Let that
      * boot reach Linux at the default rate even if the SPI fault persists. */
     if (uart_attempted && !lifecycle.armed) uart_skip_until_ready = true;
@@ -257,6 +261,28 @@ const uint8_t *IRAM_ATTR bmc_runtime_spi_done(const uint8_t *rx, size_t bits)
     return result;
 }
 
+static bool AcceptBootScreen(void)
+{
+    if (lifecycle.state != BMC_APP_RECOVERY || spl_nand_is_fel() || fel_sequence)
+        return false;
+    if (!lifecycle.charge_display)
+        return true;
+
+    /* A queued report from before a BROM reset must not cancel the new timeout.
+     * Retries in the same epoch must not restart the normal READY timer. */
+    portENTER_CRITICAL(&wire_lock);
+    bool current = !boot_seen;
+    if (current) {
+        lifecycle.charge_display = false;
+        charge_deadline_ms = 0;
+        lifecycle.released = false; /* Consume this hold until key-up. */
+    }
+    portEXIT_CRITICAL(&wire_lock);
+    if (current)
+        BmcDebugChargeHandoff();
+    return current;
+}
+
 static void receive(uint64_t now)
 {
     /* The ISR only arms published slots, so the third slot can hold both sides of this exchange. */
@@ -268,7 +294,7 @@ static void receive(uint64_t now)
     const uint32_t *request = reply;
     if (!reply || xQueueReceive(incoming, reply, 0) != pdTRUE) return;
     if (request[0] != MAGIC || request[1] != 1 || !request[2] ||
-        request[3] < 1 || request[3] > 8 ||
+        request[3] < 1 || request[3] > BMC_OP_CHARGE_DONE ||
         esp_rom_crc32_le(0, (const uint8_t *)request, FRAME_SIZE - 4) != request[512]) return;
     if (request[3] == 4) {
         if (!request[5] || request[5] > 200 ||
@@ -294,8 +320,11 @@ static void receive(uint64_t now)
     if (request[3] <= 3) {
         result = bmc_lifecycle_request(&lifecycle, request[3], request[4], now);
         if (op == 1) {
-            /* GET does not require an epoch. Zero means the sender has no PWM data. */
+            /* srgnboot can keep showing charge status without arming READY.
+             * Linux GETs carry PWM + 1 (or zero) and cannot extend this wait. */
             uint32_t hint = request[4];
+            if (hint == CHARGE_HEARTBEAT && charge_deadline_ms && lifecycle.charge_display)
+                charge_deadline_ms = now + CHARGE_TIMEOUT_MS;
             portENTER_CRITICAL(&battery_lock);
             backlight_pwm = hint && hint <= 256 ? (int)hint - 1 : -1;
             backlight_until_ms = now + 6000;
@@ -303,6 +332,17 @@ static void receive(uint64_t now)
         }
     } else if (request[4] != lifecycle.epoch) {
         result = 1;
+    } else if (op == BMC_OP_CHARGE_DONE) {
+        /* A BROM reset invalidates the queued epoch. Never synthesize APP READY. */
+        result = 2;
+        if (BmcDebugChargeAllowed() && !spl_nand_is_fel()) {
+            portENTER_CRITICAL(&wire_lock);
+            if (!boot_seen && !fel_sequence) {
+                result = bmc_lifecycle_request(&lifecycle, op, request[4], now);
+                if (!result) charge_deadline_ms = 0;
+            }
+            portEXIT_CRITICAL(&wire_lock);
+        }
     } else if (!control_handler || app_ota_pending() || lifecycle.state == BMC_APP_STOPPING) {
         result = 2;
     } else if (op == 8) {
@@ -332,7 +372,7 @@ static void receive(uint64_t now)
         if (!strncmp(command, "boot-uart-", 10)) {
             result = boot_uart_command(command, control_reply, CONTROL_REPLY_SIZE, now);
         } else if (!strcmp(command, "boot-screen-lit") || !strcmp(command, "boot-screen-unavailable")) {
-            if (lifecycle.state != BMC_APP_RECOVERY || spl_nand_is_fel() || fel_sequence) {
+            if (!AcceptBootScreen()) {
                 result = 2;
             } else {
                 bool lit = !strcmp(command, "boot-screen-lit");
@@ -405,6 +445,7 @@ static void receive(uint64_t now)
         /* A reset IRQ can invalidate this READY before its handler finishes. */
         portENTER_CRITICAL(&wire_lock);
         if (!boot_seen) {
+            charge_deadline_ms = 0;
             bmc_recovery_mark_app_ready();
             bmc_pm_boot(false);
         }
@@ -475,6 +516,7 @@ static void cut_power(bool forced)
         ESP_LOGE(TAG, "Wi-Fi stop failed: %s; soft poweroff cancelled", esp_err_to_name(err));
         return;
     }
+    BmcSleepRecordPowerOff();
     bmc_sleep_mark_off(key_raw);
     err = spl_nand_hold();
     /* Avoid back-powering the unpowered APP through idle-high signal pins. */
@@ -488,12 +530,40 @@ static void cut_power(bool forced)
         lifecycle.armed = false;
         lifecycle.released = false;
         lifecycle.shutdown_at = 0;
+        next_cable_check_ms = 0;
         ESP_LOGI(TAG, "APP powered off; waiting for key release before deep sleep");
     } else {
         bmc_sleep_mark_awake();
         bmc_runtime_power_on();
         ESP_LOGE(TAG, "power cut failed: %s; power restored for recovery", esp_err_to_name(err));
     }
+}
+
+bool BmcRuntimeChargePending(void)
+{
+    return charge_deadline_ms != 0;
+}
+
+esp_err_t BmcRuntimeBootCharge(void)
+{
+    /* srgnboot handles key release and decides whether to start Linux. */
+    key_boot_active = false;
+    bmc_sleep_mark_awake();
+    esp_err_t err = ESP_OK;
+    if (lifecycle.state == BMC_APP_OFF) {
+        err = bmc_runtime_power_on();
+        if (err == ESP_OK) app_ota_normal_boot();
+    }
+    if (err == ESP_OK) err = SplNandBootCharge();
+    if (err == ESP_OK) {
+        lifecycle.charge_display = true;
+        charge_deadline_ms = esp_timer_get_time() / 1000 + CHARGE_TIMEOUT_MS;
+        ESP_LOGI(TAG, "charge boot; waiting for heartbeat, CHARGE_DONE or boot screen");
+    } else {
+        ESP_LOGE(TAG, "charge boot: %s", esp_err_to_name(err));
+        cut_power(false);
+    }
+    return err;
 }
 
 void bmc_runtime_resume_key_boot(void)
@@ -529,11 +599,24 @@ void bmc_runtime_poll(void)
     portENTER_CRITICAL(&wire_lock);
     bool rebooted = boot_seen;
     portEXIT_CRITICAL(&wire_lock);
-    if (rebooted) bmc_runtime_reset();
+    if (rebooted) {
+        /* The BootROM's SPI reset starts the new epoch, including the first
+         * reset of a charge boot. Keep its charge heartbeat deadline. */
+        uint64_t deadline = charge_deadline_ms;
+        bool display = lifecycle.charge_display && deadline;
+        bmc_runtime_reset();
+        charge_deadline_ms = deadline;
+        lifecycle.charge_display = display;
+    }
     uint64_t now = esp_timer_get_time() / 1000;
     if (uart_trial_until && now >= uart_trial_until) uart_declined = true;
     if (uart_declined && boot_uart_baud != UART_BOOT_DEFAULT) restore_boot_uart();
     receive(now);
+    if (charge_deadline_ms && now >= charge_deadline_ms && BmcDebugChargeAllowed()) {
+        ESP_LOGW(TAG, "charge display timed out before boot handoff, returning to sleep");
+        cut_power(false);
+        return;
+    }
     bmc_files_allow(lifecycle.armed && lifecycle.state != BMC_APP_STOPPING &&
                     !app_ota_pending() && !fel_sequence);
     portENTER_CRITICAL(&wire_lock);
@@ -614,6 +697,16 @@ void bmc_runtime_poll(void)
     rescue_tracking = false;
     enum bmc_button_action action = key_boot_active ? poll_key_boot(now) :
         bmc_lifecycle_button(&lifecycle, key_stable, now);
+    /* Also cover the interval between cutting both rails and entering sleep. */
+    if (lifecycle.state == BMC_APP_OFF && lifecycle.released &&
+        (action == BMC_BUTTON_BOOT || (!key_raw && now >= next_cable_check_ms)) &&
+        BmcDebugChargeAllowed()) {
+        next_cable_check_ms = now + 200;
+        if (BmcSleepChargeRequested(action == BMC_BUTTON_BOOT)) {
+            (void)BmcRuntimeBootCharge();
+            return;
+        }
+    }
     if (action == BMC_BUTTON_RESCUE) {
 #ifdef EPASS_DISPLAY_RESCUE
         esp_err_t err = bmc_debug_key_rescue();
@@ -636,7 +729,8 @@ void bmc_runtime_poll(void)
         }
         ESP_LOGI(TAG, "power button boot: %s", esp_err_to_name(err));
     } else if (action == BMC_BUTTON_CUT ||
-               (lifecycle.shutdown_at && now >= lifecycle.shutdown_at)) {
+               (lifecycle.shutdown_at && now >= lifecycle.shutdown_at &&
+                (!lifecycle.charge_display || BmcDebugChargeAllowed()))) {
         cut_power(action == BMC_BUTTON_CUT);
     }
 }

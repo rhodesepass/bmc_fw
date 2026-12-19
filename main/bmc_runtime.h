@@ -6,6 +6,8 @@
 
 esp_err_t bmc_runtime_init(void);
 void bmc_runtime_resume_key_boot(void);
+esp_err_t BmcRuntimeBootCharge(void);
+bool BmcRuntimeChargePending(void);
 typedef esp_err_t (*bmc_runtime_control_fn)(const char *request, char *response, size_t capacity);
 void bmc_runtime_set_control(bmc_runtime_control_fn handler);
 esp_err_t bmc_runtime_power_on(void);

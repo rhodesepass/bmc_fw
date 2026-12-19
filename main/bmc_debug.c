@@ -580,6 +580,19 @@ esp_err_t bmc_debug_link_command(const char *request, char *response, size_t cap
     return err;
 }
 
+/* Called by the runtime with control_lock held. */
+bool BmcDebugChargeAllowed(void)
+{
+    return boot_decided && !sleep_preparing && !self_ota_active && !app_ota_pending() &&
+           !download_at && !rescue_mode && !fel_default;
+}
+
+/* Called once by the runtime under control_lock, before Linux sends READY. */
+void BmcDebugChargeHandoff(void)
+{
+    normal_boot_started_ms = esp_timer_get_time() / 1000;
+}
+
 bool bmc_debug_prepare_sleep(void)
 {
     if (!control_lock) return false;
@@ -750,7 +763,8 @@ static void debug_task(void *arg)
             if (!sleep_preparing) bmc_runtime_poll();
             if (!sleep_preparing) {
                 bool app_ready = bmc_runtime_app_ready();
-                if (app_ready) normal_boot_started_ms = 0;
+                if (app_ready || BmcRuntimeChargePending() || bmc_runtime_can_sleep())
+                    normal_boot_started_ms = 0;
 #ifdef EPASS_DISPLAY_RESCUE
                 else if (normal_boot_started_ms && !rescue_mode && !held && !spl_nand_is_fel() &&
                          !app_ota_pending() && !self_ota_active &&
@@ -813,7 +827,7 @@ static void log_heap(const char *stage)
                  (int)esp_reset_reason());
 }
 
-esp_err_t bmc_debug_init(bool key_boot)
+esp_err_t bmc_debug_init(bmc_boot_t boot)
 {
     control_lock = xSemaphoreCreateMutex();
     if (!control_lock) return ESP_ERR_NO_MEM;
@@ -857,10 +871,10 @@ esp_err_t bmc_debug_init(bool key_boot)
     ESP_RETURN_ON_ERROR(ble_error, TAG, "BLE");
     bmc_recovery_mark_bmc_alive();
     ESP_RETURN_ON_ERROR(bmc_pm_radio_ready(), TAG, "BLE power management");
-    if (key_boot) {
-        bmc_runtime_resume_key_boot();
-        esp_err_t err = bmc_debug_boot_default(true);
-        if (err != ESP_OK) ESP_LOGE(TAG, "Key boot: %s", esp_err_to_name(err));
+    if (boot != BMC_BOOT_DEFAULT) {
+        if (boot == BMC_BOOT_KEY) bmc_runtime_resume_key_boot();
+        esp_err_t err = bmc_debug_boot_default(boot);
+        if (err != ESP_OK) ESP_LOGE(TAG, "Wake boot: %s", esp_err_to_name(err));
     }
     if (xTaskCreate(debug_task, "bmc_uart", 4096, NULL, 7, NULL) != pdPASS)
         return ESP_ERR_NO_MEM;
@@ -868,7 +882,7 @@ esp_err_t bmc_debug_init(bool key_boot)
     return ESP_OK;
 }
 
-esp_err_t bmc_debug_boot_default(bool key_boot)
+esp_err_t bmc_debug_boot_default(bmc_boot_t boot)
 {
     xSemaphoreTake(control_lock, portMAX_DELAY);
     if (boot_decided || spi_error != ESP_OK) {
@@ -897,12 +911,16 @@ esp_err_t bmc_debug_boot_default(bool key_boot)
         return rerr;
     }
 #endif
-    esp_err_t err = fel_default && !key_boot ? spl_nand_enter_fel() :
-        spl_nand_boot(false);
+    bool fel = fel_default && boot != BMC_BOOT_KEY;
+    bool charge = boot == BMC_BOOT_CHARGE && !fel;
+    esp_err_t err;
+    if (fel) err = spl_nand_enter_fel();
+    else if (charge) err = BmcRuntimeBootCharge();
+    else err = spl_nand_boot(false);
     spi_error = err;
     if (err == ESP_OK) {
         held = false;
-        if (!(fel_default && !key_boot))
+        if (!fel && !charge)
             normal_boot_started_ms = esp_timer_get_time() / 1000;
     }
     xSemaphoreGive(control_lock);

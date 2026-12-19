@@ -29,6 +29,33 @@ static esp_err_t read_setting(nvs_handle_t handle, const char *key, char *value,
     return err == ESP_ERR_NVS_NOT_FOUND ? ESP_OK : err;
 }
 
+static uint32_t BootinfoSum(const char *text)
+{
+    uint32_t sum = 0;
+    for (size_t i = 0; i < BOOTINFO_SIZE; ++i)
+        sum += (uint32_t)(uint8_t)text[i] << (8 * (i % 4));
+    return sum;
+}
+
+esp_err_t BootinfoBuildCharge(char text[BOOTINFO_SIZE], uint32_t *sum)
+{
+    static const char marker[] = "charge=1\n";
+    const char *nul = memchr(bootinfo_text, 0, BOOTINFO_SIZE);
+    if (!nul) return ESP_ERR_INVALID_SIZE;
+    size_t n = nul - bootinfo_text;
+    if (!n) return ESP_ERR_INVALID_ARG;
+    bool separator = bootinfo_text[n - 1] != '\n';
+    if (n + separator + sizeof(marker) > BOOTINFO_SIZE) return ESP_ERR_INVALID_SIZE;
+
+    /* Only the transient first page carries this field. Preserve extracmd verbatim. */
+    memset(text, 0, BOOTINFO_SIZE);
+    memcpy(text, bootinfo_text, n);
+    if (separator) text[n++] = '\n';
+    memcpy(text + n, marker, sizeof(marker));
+    *sum = BootinfoSum(text);
+    return ESP_OK;
+}
+
 esp_err_t bootinfo_init(void)
 {
     char model[sizeof(boot_model)] = "", extra[161] = "", verbose[2] = "1";
@@ -69,9 +96,7 @@ esp_err_t bootinfo_init(void)
         app->app_elf_sha256[4], app->app_elf_sha256[5], app->app_elf_sha256[6], app->app_elf_sha256[7]);
     if (extra_len < 0 || (size_t)extra_len >= sizeof(bootinfo_text) - n) return ESP_ERR_INVALID_SIZE;
 #endif
-    bootinfo_sum = 0;
-    for (size_t i = 0; i < sizeof(bootinfo_text); ++i)
-        bootinfo_sum += (uint32_t)(uint8_t)bootinfo_text[i] << (8 * (i % 4));
+    bootinfo_sum = BootinfoSum(bootinfo_text);
     return ESP_OK;
 }
 

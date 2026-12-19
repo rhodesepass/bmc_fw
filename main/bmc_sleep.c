@@ -45,10 +45,49 @@ static const gpio_num_t output_pins[] = {
 };
 static RTC_NOINIT_ATTR uint32_t pocket_rtc_tick;
 static RTC_NOINIT_ATTR uint32_t pocket_rtc_tick_inv;
+/* The charger IRQ also reports faults and charge completion. Only a known
+ * absent -> present transition may wake D1s without a button press. */
+enum { CABLE_OUT = 0x4f555421u, CABLE_IN = 0x504c5547u };
+static RTC_NOINIT_ATTR uint32_t off_cable;
+
+void BmcSleepRecordPowerOff(void)
+{
+    bool present;
+    if (Bq25601ReadExternalPower(&present) == ESP_OK)
+        off_cable = present ? CABLE_IN : CABLE_OUT;
+    else
+        off_cable = 0;
+}
+
+static bool ChargeRequested(bool present, bool key)
+{
+    bool inserted = off_cable == CABLE_OUT && present;
+    off_cable = present ? CABLE_IN : CABLE_OUT;
+#if CONFIG_BMC_BLE_DEBUG
+    return inserted || (present && key);
+#else
+    (void)key;
+    (void)inserted;
+    return false;
+#endif
+}
+
+bool BmcSleepChargeRequested(bool key)
+{
+    bool present;
+    return Bq25601ReadExternalPower(&present) == ESP_OK && ChargeRequested(present, key);
+}
 
 static bool power_key_down(void)
 {
     return gpio_get_level(BMC_PIN_ESP_WAKE) == 0;
+}
+
+static bool pocket_key_seen;
+static bool ObservePocketKey(void)
+{
+    pocket_key_seen |= power_key_down();
+    return pocket_key_seen;
 }
 
 static volatile uint32_t *retained(void)
@@ -152,7 +191,15 @@ static esp_err_t enter_sleep(bool pocket_allowed)
     uint64_t mask = 1ULL << BMC_PIN_ESP_WAKE;
     bool chrg_high = gpio_get_level(BMC_PIN_CHRG_IRQ) != 0;
     if (chrg_high) mask |= 1ULL << BMC_PIN_CHRG_IRQ;
-    if (pocket_allowed) {
+    /* BLE shutdown or a pocket pulse can straddle an insertion. Re-enter via
+     * deep sleep so the full BLE stack starts with a clean controller. */
+    bool present = status.power_good && status.vbus != BQ25601_VBUS_USB_OTG;
+    bool inserted = off_cable == CABLE_OUT && present;
+    if (!inserted) off_cable = present ? CABLE_IN : CABLE_OUT;
+    if (inserted) {
+        err = esp_sleep_enable_timer_wakeup(10000ULL);
+        if (err != ESP_OK) return err;
+    } else if (pocket_allowed) {
         err = esp_sleep_enable_timer_wakeup(bmc_pass_next_pocket_sleep_us(esp_random()));
         if (err != ESP_OK) return err;
     } else if (!chrg_high) {
@@ -190,7 +237,7 @@ static void retry(esp_err_t err)
     } while (esp_timer_get_time() < retry_at);
 }
 
-bool bmc_sleep_boot(void)
+bmc_boot_t bmc_sleep_boot(void)
 {
     bool key_boot = bmc_sleep_key_pending(retained());
     bool wait_release = bmc_sleep_wait_release(retained());
@@ -204,7 +251,7 @@ bool bmc_sleep_boot(void)
         /* Clear stale holds after a maintenance crash or a corrupted RTC marker. */
         if (reset_reason != ESP_RST_POWERON) release_pins();
         bmc_sleep_mark_awake();
-        return false;
+        return BMC_BOOT_DEFAULT;
     }
     ESP_ERROR_CHECK(off_pins());
     if (wait_release) {
@@ -222,13 +269,30 @@ bool bmc_sleep_boot(void)
         }
         bmc_sleep_mark_off(false);
     }
+    /* GPIO0 may be high again by the time the application runs. Only use
+     * that latched press for charge display, never for a normal key boot. */
+    bool tapped = !wait_release && (key_boot || (reset_reason == ESP_RST_DEEPSLEEP &&
+                   (wake_pins & (1ULL << BMC_PIN_ESP_WAKE))));
     for (;;) {
-        if (!gpio_get_level(BMC_PIN_ESP_WAKE)) {
-            if (!key_boot) bmc_sleep_start_key_boot();
-            break;
+        bool pressed = power_key_down();
+        if (pressed && !key_boot) bmc_sleep_start_key_boot();
+        phase = "charger_init";
+        esp_err_t err = bq25601_init();
+        bool present = false;
+        if (err == ESP_OK) err = Bq25601ReadExternalPower(&present);
+        if (err == ESP_OK && ChargeRequested(present, tapped || pressed)) {
+            if (bmc_recovery_boot_attempts() >= BMC_RECOVERY_FAILED_BOOTS)
+                bmc_recovery_request_rescue();
+            bmc_sleep_mark_awake();
+            release_pins();
+            phase = "awake";
+            return BMC_BOOT_CHARGE;
         }
+        if (pressed) break;
         key_boot = false;
         bmc_sleep_mark_off(false);
+        if (err != ESP_OK) { retry(err); continue; }
+        tapped = false;
         bmc_pass_init(true);
         uint32_t cur_tick = (uint32_t)rtc_time_get();
         if (pocket_rtc_tick_inv == ~pocket_rtc_tick) {
@@ -240,19 +304,18 @@ bool bmc_sleep_boot(void)
         pocket_rtc_tick = cur_tick;
         pocket_rtc_tick_inv = ~cur_tick;
 
-        phase = "charger_init";
-        esp_err_t err = bq25601_init();
         bool pocket = false;
-        if (err == ESP_OK && bmc_pass_is_configured() && bmc_pass_get_mode() == BMC_PASS_AUTO) {
+        if (bmc_pass_is_configured() && bmc_pass_get_mode() == BMC_PASS_AUTO) {
             bat_gauge_snapshot_t snap = {0};
             if (bat_gauge_init() == ESP_OK && bat_gauge_update(&snap, -1, BAT_LOAD_APP_OFF) == ESP_OK)
                 pocket = bmc_pass_pocket_allowed(snap.soc_pct, snap.chg.power_good, snap.valid);
             else
                 pocket = bmc_pass_pocket_allowed(0, false, false);
         }
-        if (err == ESP_OK && pocket && (wake_cause & (1u << ESP_SLEEP_WAKEUP_TIMER))) {
+        if (pocket && (wake_cause & (1u << ESP_SLEEP_WAKEUP_TIMER))) {
             phase = "pocket_ble";
-            ble_debug_pocket_pulse(power_key_down);
+            pocket_key_seen = false;
+            ble_debug_pocket_pulse(ObservePocketKey);
             uint32_t after_tick = (uint32_t)rtc_time_get();
             uint64_t pulse_ms = rtc_time_slowclk_to_us(after_tick - pocket_rtc_tick,
                                                        esp_clk_slowclk_cal_get()) / 1000;
@@ -260,16 +323,23 @@ bool bmc_sleep_boot(void)
                 bmc_pass_advance_time((uint32_t)pulse_ms, true);
             pocket_rtc_tick = after_tick;
             pocket_rtc_tick_inv = ~after_tick;
-            if (!gpio_get_level(BMC_PIN_ESP_WAKE)) continue;
+            if (ObservePocketKey()) {
+                /* Pocket BLE disabled the controller. Retain even a released
+                 * tap through the C3 restart before initializing full BLE. */
+                if (BmcSleepChargeRequested(true)) {
+                    bmc_sleep_start_key_boot();
+                    esp_restart();
+                }
+                if (power_key_down()) continue;
+            }
             pocket = bmc_pass_pocket_allowed(0, false, false) && pocket;
         }
-        if (err == ESP_OK) err = enter_sleep(pocket);
-        retry(err);
+        retry(enter_sleep(pocket));
     }
     if (bmc_recovery_boot_attempts() >= BMC_RECOVERY_FAILED_BOOTS) bmc_recovery_request_rescue();
     release_pins();
     phase = "awake";
-    return true;
+    return BMC_BOOT_KEY;
 }
 
 void bmc_sleep_poll(void)
@@ -281,8 +351,14 @@ void bmc_sleep_poll(void)
     esp_err_t err = bmc_wifi_stop();
     if (err != ESP_OK) { retry(err); return; }
     phase = "ble_stop";
-    err = ble_debug_stop();
-    if (err == ESP_ERR_NOT_FINISHED) { request_key_boot(); return; }
+    /* A short tap must not fall between the main task's two-second polls. */
+    int64_t until = esp_timer_get_time() + 2000000;
+    while ((err = ble_debug_stop()) == ESP_ERR_NOT_FINISHED) {
+        request_key_boot();
+        ESP_ERROR_CHECK(esp_task_wdt_reset());
+        if (esp_timer_get_time() >= until) return;
+        vTaskDelay(pdMS_TO_TICKS(10) + 1);
+    }
     if (err != ESP_OK) { retry(err); return; }
     int soc = 0;
     bool vbus = false, bat_ok = false;

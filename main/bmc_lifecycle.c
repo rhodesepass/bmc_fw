@@ -12,14 +12,21 @@ unsigned bmc_lifecycle_request(struct bmc_lifecycle *s, unsigned op,
     if (epoch != s->epoch) return 1;
     if (op == 2) {
         if (s->state == BMC_APP_OFF || s->state == BMC_APP_STOPPING) return 2;
+        s->charge_display = false;
         s->armed = true;
         s->state = BMC_APP_RUNNING;
         return 0;
     }
-    if (op != 3) return 1;
-    if (!s->armed || s->state == BMC_APP_OFF) return 2;
-    /* Retransmissions must not keep postponing an accepted shutdown. */
-    if (s->state != BMC_APP_STOPPING) s->shutdown_at = now_ms + 300;
+    if (op == BMC_OP_CHARGE_DONE) {
+        if (!s->charge_display || s->armed ||
+            (s->state != BMC_APP_RECOVERY && s->state != BMC_APP_STOPPING)) return 2;
+    } else {
+        if (op != 3) return 1;
+        if (!s->armed || s->state == BMC_APP_OFF) return 2;
+    }
+    /* Keep the first deadline on retries. A failed soft cut can be retried. */
+    if (s->state != BMC_APP_STOPPING || (s->charge_display && !s->shutdown_at))
+        s->shutdown_at = now_ms + 300;
     s->state = BMC_APP_STOPPING;
     return 0;
 }

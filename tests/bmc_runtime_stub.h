@@ -76,6 +76,7 @@ static void fake_log(const char *tag, const char *format, ...)
     (void)format;
 }
 #define ESP_LOGI(...) fake_log(__VA_ARGS__)
+#define ESP_LOGW(...) fake_log(__VA_ARGS__)
 #define ESP_LOGE(...) fake_log(__VA_ARGS__)
 static const char *esp_err_to_name(esp_err_t err) { return err ? "ERROR" : "OK"; }
 static int64_t esp_timer_get_time(void) { return fake_us; }

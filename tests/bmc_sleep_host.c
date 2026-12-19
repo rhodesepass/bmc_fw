@@ -17,15 +17,28 @@ void bmc_recovery_note_d1s_failure(void)
 }
 esp_err_t bq25601_init(void) { ++charge_calls; return charge_error; }
 esp_err_t bq25601_set_otg(bool enable) { assert(!enable); ++charge_calls; return charge_error; }
-esp_err_t bq25601_read_status(bq25601_status_t *s) { memset(s, 0, sizeof(*s)); return charge_error; }
 
 static bool pass_configured;
 static bmc_pass_mode_t pass_mode = BMC_PASS_AUTO;
 static uint32_t pass_pocket_ms;
 static int fake_soc = 80;
 static bool fake_vbus;
+static bool fake_otg, plug_during_pulse;
+static esp_err_t read_error;
+esp_err_t Bq25601ReadExternalPower(bool *present)
+{
+    if (read_error) return read_error;
+    *present = fake_vbus && !fake_otg;
+    return ESP_OK;
+}
+esp_err_t bq25601_read_status(bq25601_status_t *s)
+{
+    *s = (bq25601_status_t){ .power_good = fake_vbus,
+        .vbus = fake_otg ? BQ25601_VBUS_USB_OTG : BQ25601_VBUS_USB_SDP };
+    return charge_error;
+}
 static unsigned pulse_calls;
-static bool press_key_during_pulse;
+static bool press_key_during_pulse, release_during_pulse;
 
 void bmc_pass_init(bool fast_wake) { (void)fast_wake; }
 void bmc_pass_advance_time(uint32_t delta_ms, bool in_pocket)
@@ -69,9 +82,11 @@ void ble_debug_pocket_pulse(bool (*abort_requested)(void))
     assert(levels[18] == 1 && levels[19] == 1 && levels[3] == 0);
     ++pulse_calls;
     now_ms += 260;
+    if (plug_during_pulse) fake_vbus = true;
     if (press_key_during_pulse) {
         levels[0] = 0;
         assert(abort_requested && abort_requested());
+        if (release_during_pulse) levels[0] = 1;
     }
 }
 
@@ -95,9 +110,11 @@ static void fresh(void)
     pass_mode = BMC_PASS_AUTO;
     pass_pocket_ms = 0;
     fake_soc = 80;
-    fake_vbus = false;
+    fake_vbus = fake_otg = plug_during_pulse = false;
+    read_error = ESP_OK;
+    BmcSleepRecordPowerOff();
     pulse_calls = 0;
-    press_key_during_pulse = false;
+    press_key_during_pulse = release_during_pulse = false;
     pocket_rtc_tick = pocket_rtc_tick_inv = 0;
     rtc.custom[0] = bmc_recovery_encode(0);
     rtc.custom[3] = BMC_SLEEP_BOOTLOADER_MAGIC;
@@ -121,8 +138,113 @@ static void expect_sleep(void (*fn)(void))
     assert(wake_mask & 1);
 }
 
+static void TestChargeWake(void)
+{
+    fresh();
+    reason = ESP_RST_POWERON;
+    fake_vbus = true;
+    assert(bmc_sleep_boot() == BMC_BOOT_DEFAULT);
+
+    fresh();
+    fake_vbus = true;
+    assert(bmc_sleep_boot() == BMC_BOOT_CHARGE);
+    assert(!held[18] && !held[19] && !held[3]);
+    assert(!bmc_sleep_key_pending(rtc.custom) && !bmc_sleep_retained(rtc.custom));
+    assert(!bmc_recovery_d1s_attempts());
+
+    // Screen timeout, still plugged. Further charger interrupts stay dark.
+    BmcSleepRecordPowerOff();
+    bmc_sleep_mark_off(false);
+    expect_sleep(wake);
+    expect_sleep(wake);
+    fake_vbus = false;
+    expect_sleep(wake);
+    fake_vbus = true;
+    assert(bmc_sleep_boot() == BMC_BOOT_CHARGE);
+
+    // A short press may be gone before bootloader or application sampling.
+    fresh();
+    fake_vbus = true;
+    BmcSleepRecordPowerOff();
+    pins = 1;
+    assert(levels[0] && bmc_sleep_boot() == BMC_BOOT_CHARGE);
+    fresh();
+    fake_vbus = true;
+    BmcSleepRecordPowerOff();
+    bmc_sleep_retain_key(rtc.custom, 0);
+    pins = 0;
+    assert(bmc_sleep_boot() == BMC_BOOT_CHARGE && !bmc_sleep_key_pending(rtc.custom));
+    fresh();
+    fake_vbus = true;
+    BmcSleepRecordPowerOff();
+    levels[0] = 0;
+    assert(bmc_sleep_boot() == BMC_BOOT_CHARGE && !bmc_sleep_key_pending(rtc.custom));
+
+    fresh();
+    fake_vbus = true;
+    BmcSleepRecordPowerOff();
+    bmc_sleep_mark_off(true);
+    pins = 1;
+    levels[0] = 0;
+    key_release_ms = 80;
+    expect_sleep(wake);
+
+    fresh();
+    fake_otg = fake_vbus = true;
+    expect_sleep(wake);
+    fresh();
+    fake_vbus = true;
+    BmcSleepRecordPowerOff();
+    read_error = ESP_FAIL;
+    assert(!BmcSleepChargeRequested(false));
+    read_error = ESP_OK;
+    assert(!BmcSleepChargeRequested(false));
+    assert(BmcSleepChargeRequested(true));
+
+    // Plugged between the cut and deep sleep. Do not consume the edge.
+    fresh();
+    ready = fake_vbus = true;
+    expect_sleep(bmc_sleep_poll);
+    assert(timer_us == 10000);
+    cause = 1u << ESP_SLEEP_WAKEUP_TIMER;
+    pins = 0;
+    assert(bmc_sleep_boot() == BMC_BOOT_CHARGE);
+
+    fresh();
+    pass_configured = plug_during_pulse = true;
+    cause = 1u << ESP_SLEEP_WAKEUP_TIMER;
+    pins = 0;
+    expect_sleep(wake);
+    assert(timer_us == 10000 && pulse_calls == 1);
+    assert(bmc_sleep_boot() == BMC_BOOT_CHARGE && pulse_calls == 1);
+
+    fresh();
+    fake_vbus = pass_configured = true;
+    BmcSleepRecordPowerOff();
+    cause = 1u << ESP_SLEEP_WAKEUP_TIMER;
+    pins = 0;
+    press_key_during_pulse = release_during_pulse = true;
+    int event = setjmp(jump);
+    if (!event) { bmc_sleep_boot(); assert(!"expected a retained tap"); }
+    assert(event == 4 && bmc_sleep_key_pending(rtc.custom) && levels[0]);
+    assert(bmc_sleep_boot() == BMC_BOOT_CHARGE);
+
+    fresh();
+    fake_vbus = ready = true;
+    BmcSleepRecordPowerOff();
+    ble_error = ESP_ERR_NOT_FINISHED;
+    levels[0] = 0;
+    event = setjmp(jump);
+    if (!event) { bmc_sleep_poll(); assert(!"expected a retained BLE-stop tap"); }
+    assert(event == 4 && bmc_sleep_key_pending(rtc.custom));
+    levels[0] = 1;
+    pins = 0;
+    assert(bmc_sleep_boot() == BMC_BOOT_CHARGE);
+}
+
 int main(void)
 {
+    TestChargeWake();
     fresh();
     expect_sleep(wake);
     assert(charge_calls == 2 && !stop_calls && wake_mask == 5 && !timer_us);
@@ -156,7 +278,7 @@ int main(void)
     now_ms = 500;
     bmc_sleep_retain_key(rtc.custom, 200);
     assert(bmc_sleep_boot());
-    assert(!charge_calls && bmc_sleep_key_pending(rtc.custom));
+    assert(charge_calls == 1 && bmc_sleep_key_pending(rtc.custom));
     assert(bmc_sleep_key_elapsed_ms() == 300 && bmc_recovery_boot_attempts() == 0);
     now_ms = 2700;
     assert(bmc_sleep_key_elapsed_ms() == 2500);

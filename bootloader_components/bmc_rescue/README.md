@@ -11,9 +11,10 @@ CONFIG_BOOTLOADER_CUSTOM_RESERVE_RTC_SIZE=0x10
 CONFIG_BOOTLOADER_CUSTOM_RESERVE_RTC_IN_CRC=n
 ```
 
-连续三次启动未获得 APP READY，第四次启动进入恢复。深睡时检测到按键立即
-加载 BMC 应用并传递 RTC 按下时间，应用在提供 SPL 的同时计时。1 秒前松手切断
-APP 电源，持续按满 5 秒进入 ROM 恢复。BMC 非冷启动时也可长按 5 秒请求恢复。
+深睡时检测到按键立即加载 BMC 应用并传递 RTC 按下时间。纯电池下，应用在提供
+SPL 的同时计时，开机图亮起后可松手。无开机图时按满 1 秒可松手，持续按满 5 秒
+请求救援。外电有效时由 BMC 应用选择[关机充电显示](../../README.md#关机充电显示)，
+短按松手保留充电界面。BMC 非冷启动时也可长按 5 秒请求恢复。
 纯电池下继续长按可触发 BQ25601 QON 硬复位。QON 断电后的冷启动不重新判定仍
 按住的键。计数仅在 APP READY 后清零。
 实际进入 ROM、D1s FEL 和供电时序仍需结合具体硬件验证。

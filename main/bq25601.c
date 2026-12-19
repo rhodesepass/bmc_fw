@@ -305,6 +305,21 @@ esp_err_t bq25601_set_otg(bool enable)
     return err;
 }
 
+/* Do not acknowledge REG09 faults while watching for cable edges. */
+esp_err_t Bq25601ReadExternalPower(bool *present)
+{
+    if (!present) return ESP_ERR_INVALID_ARG;
+    if (!s_lock || !s_dev) return ESP_ERR_INVALID_STATE;
+    uint8_t status;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    esp_err_t err = reg_read(BQ25601_REG_SS, &status);
+    if (err == ESP_OK)
+        *present = !s_otg && (status & (1u << 2)) &&
+                   vbus_state(status) != BQ25601_VBUS_USB_OTG;
+    xSemaphoreGive(s_lock);
+    return err;
+}
+
 esp_err_t bq25601_read_status(bq25601_status_t *out)
 {
     if (!out) return ESP_ERR_INVALID_ARG;

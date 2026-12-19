@@ -45,7 +45,7 @@ void app_main(void)
              BMC_PIN_SPI_SCLK, BMC_PIN_SPI_CS, BMC_PIN_SPI_MOSI, BMC_PIN_SPI_MISO,
              BMC_PIN_APP_CORE_DIS, BMC_PIN_MAINSYS_DIS);
     ESP_ERROR_CHECK(bmc_pm_init());
-    bool key_boot = bmc_sleep_boot();
+    bmc_boot_t boot = bmc_sleep_boot();
     esp_err_t charger_err = bq25601_init();
     if (charger_err != ESP_OK)
         ESP_LOGE(TAG, "charger configuration: %s", esp_err_to_name(charger_err));
@@ -55,21 +55,21 @@ void app_main(void)
         ESP_LOGE(TAG, "MAINSYS control: %s; Wi-Fi remains unavailable", esp_err_to_name(power_err));
 
 #if CONFIG_BMC_BLE_DEBUG
-    esp_err_t debug_err = bmc_debug_init(key_boot);
+    esp_err_t debug_err = bmc_debug_init(boot);
     ESP_ERROR_CHECK(esp_task_wdt_reset());
-    if (debug_err == ESP_OK && !key_boot) {
+    if (debug_err == ESP_OK && boot == BMC_BOOT_DEFAULT) {
         vTaskDelay(pdMS_TO_TICKS(CONFIG_BMC_DEBUG_BOOT_DELAY_MS));
         ESP_ERROR_CHECK(esp_task_wdt_reset());
-        debug_err = bmc_debug_boot_default(false);
+        debug_err = bmc_debug_boot_default(boot);
     }
     if (debug_err != ESP_OK) {
-        if (key_boot) esp_restart();
+        if (boot != BMC_BOOT_DEFAULT) esp_restart();
         ESP_LOGE(TAG, "Debug boot: %s; releasing D1s for recovery", esp_err_to_name(debug_err));
         if (spl_nand_enter_fel() != ESP_OK)
             gpio_set_level(BMC_PIN_APP_RESET, 1);
     }
 #elif CONFIG_BMC_SPL_NAND
-    (void)key_boot;
+    (void)boot;
     esp_err_t boot_err = spl_nand_start();
     if (boot_err != ESP_OK)
         ESP_LOGE(TAG, "SPL NAND: %s; D1s held in reset", esp_err_to_name(boot_err));

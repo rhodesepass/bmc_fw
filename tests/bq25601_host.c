@@ -179,8 +179,20 @@ int main(int argc, char **argv)
             assert(bq25601_poll() == ESP_OK);
             assert_profile();
         }
-        regs[8] = 0x54;
         regs[9] = 0x80;
+        bool external = true;
+        regs[8] = 0x40;
+        assert(Bq25601ReadExternalPower(&external) == ESP_OK && !external);
+        regs[8] = 0xe4; /* boost, even with a stale power-good bit */
+        assert(Bq25601ReadExternalPower(&external) == ESP_OK && !external);
+        regs[8] = 0x5c; /* charge terminated */
+        assert(Bq25601ReadExternalPower(&external) == ESP_OK && external);
+        fail_at = operations + 1;
+        assert(Bq25601ReadExternalPower(&external) != ESP_OK && external);
+        fail_at = 0;
+        regs[8] = 0x54;
+        assert(Bq25601ReadExternalPower(&external) == ESP_OK && external);
+        assert(regs[9] == 0x80);
         bq25601_status_t status;
         assert(bq25601_read_status(&status) == ESP_OK);
         assert(status.fault_latched == 0x80 && status.fault == 0);

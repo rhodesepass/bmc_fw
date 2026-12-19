@@ -1,4 +1,5 @@
 from pathlib import Path
+import os
 import shutil
 import subprocess
 import tempfile
@@ -8,7 +9,7 @@ import unittest
 TESTS = Path(__file__).resolve().parent
 HEADERS = (
     "esp_err.h", "driver/gpio.h", "sdkconfig.h", "driver/spi_slave.h",
-    "esp_private/spi_slave_internal.h", "esp_attr.h", "esp_heap_caps.h",
+    "esp_private/spi_slave_internal.h", "esp_attr.h", "esp_heap_caps.h", "esp_app_desc.h", "esp_mac.h", "nvs.h",
     "esp_intr_alloc.h", "esp_log.h", "esp_partition.h", "hal/dma_types.h", "freertos/FreeRTOS.h",
     "freertos/task.h", "freertos/semphr.h", "esp_check.h", "esp_cpu.h", "esp_timer.h",
 )
@@ -42,6 +43,8 @@ class SplNandHostTests(unittest.TestCase):
                         str(TESTS / "spl_nand_host.c"), "-o", str(binary)], check=True)
         for mode in ([], ["52-pages"], ["bad-checksum"], ["bad-size"], ["runtime-wide"], ["trace"], ["logo"], ["initial-reset"]):
             subprocess.run([str(binary), *mode], check=True)
+        if image := os.getenv("EPASS_SRGNBOOT_IMAGE"):
+            subprocess.run([binary, "logo", image], check=True)
 
     def test_reuse_asserted_reset_only_on_first_normal_boot(self):
         subprocess.run([str(self.binary), "initial-reset"], check=True)
@@ -49,8 +52,10 @@ class SplNandHostTests(unittest.TestCase):
     def test_trace_is_allocated_on_demand(self):
         subprocess.run([str(self.binary), "trace"], check=True)
 
-    def test_rom_custom_and_stock_backup(self):
+    def test_rom_logo_stock_and_one_shot_charge(self):
         subprocess.run([str(self.binary), "logo"], check=True)
+        if image := os.getenv("EPASS_SRGNBOOT_IMAGE"):
+            subprocess.run([self.binary, "logo", image], check=True)
 
     def test_real_spl_page_sequence(self):
         subprocess.run([str(self.binary), "52-pages"], check=True)

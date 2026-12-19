@@ -2,7 +2,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include "esp_idf_stub.h"
+#include "bootinfo_stub.h"
+#include "../main/bootinfo.c"
 
 static uint8_t flash_data[2 * 128 * 1024];
 __asm__(".set _binary_falcon_spl_start,flash_data\n"
@@ -27,9 +28,6 @@ static int64_t clock_us, reset_asserted_us;
 
 #include "../main/spl_nand.c"
 #undef memcpy
-char bootinfo_text[BOOTINFO_SIZE];
-uint32_t bootinfo_sum;
-esp_err_t bootinfo_init(void) { return ESP_OK; }
 esp_err_t boot_logo_init(const uint8_t *base, size_t size)
 {
     assert(base == flash_data && size == image_length);
@@ -251,8 +249,23 @@ static bool cache_busy(void)
     return (response[2] & 1) != 0;
 }
 
+static void ExpectedHead(uint8_t *head, const uint8_t *base, const char *text)
+{
+    memcpy(head, base, PAGE_SIZE);
+    memcpy(head + BOOTINFO_OFFSET, text, BOOTINFO_SIZE);
+    uint32_t sum = 0;
+    for (unsigned i = 0; i < get_le32(base + 16); i += 4)
+        sum += i == 12 ? CHECKSUM_STAMP : get_le32((i < PAGE_SIZE ? head : base) + i);
+    put_le32(head + 12, sum);
+}
+
 static void check_cache(const uint8_t *expected)
 {
+    uint8_t head[PAGE_SIZE];
+    if (expected == flash_data) {
+        ExpectedHead(head, flash_data, bootinfo_text);
+        expected = head;
+    }
     uint8_t command[4 + 2048] = { 0x0b, 0, 0, 0 };
     uint8_t response[sizeof(command)];
     if (pending_row != INVALID_PAGE) {
@@ -295,14 +308,104 @@ static void check_trace(void)
     puts("on-demand trace allocation, readback and reset passed");
 }
 
+static void CheckHead(unsigned copy, const uint8_t *expected)
+{
+    unsigned row = copy * PAGE_COUNT;
+    uint8_t read[] = {0x13, 0, row >> 8, row};
+    exchange(read, sizeof(read), NULL);
+    check_cache(expected);
+}
+
+static void CheckChargeBoot(const uint8_t *stock, const uint8_t *combined,
+                            const uint8_t *asset, const boot_logo_info_t *info)
+{
+    assert(strstr(bootinfo_text, "\nextracmd=quiet init=/preinit -- test\n"));
+    assert(!strstr(bootinfo_text, "\ncharge="));
+    char text[BOOTINFO_SIZE] = {0};
+    assert(strlen(bootinfo_text) + sizeof("charge=1\n") <= sizeof(text));
+    strcpy(text, bootinfo_text);
+    strcat(text, "charge=1\n");
+    uint8_t charge[PAGE_SIZE], logo[PAGE_SIZE], reset[] = {0xff};
+    ExpectedHead(charge, stock, text);
+    ExpectedHead(logo, combined, text);
+    unsigned opens = nvs_opens;
+    assert(SplNandBootCharge() == ESP_OK);
+    exchange(reset, sizeof(reset), NULL);
+    CheckHead(0, charge);
+    CheckHead(0, charge);
+    assert(spl_nand_hold() == ESP_OK && !charge_boot);
+    spl_nand_logo_publish(1, asset, info);
+    assert(SplNandBootCharge() == ESP_OK);
+    exchange(reset, sizeof(reset), NULL);
+    for (unsigned copy = 0; copy < 8; ++copy) {
+        if (copy) exchange(reset, sizeof(reset), NULL);
+        CheckHead(copy, copy < 6 ? logo : charge);
+        CheckHead(copy, copy < 6 ? logo : charge);
+    }
+    assert(!stats.cache_misses);
+    /* A watchdog reset before any application traffic must also boot normally. */
+    exchange(reset, sizeof(reset), NULL);
+    CheckHead(0, combined);
+    CheckHead(7, stock);
+    assert(SplNandBootCharge() == ESP_OK);
+    CheckHead(0, logo);
+    spl_nand_logo_publish(2, asset, info);
+    CheckHead(1, logo);
+    uint8_t app[64] = {'E', 'P', 'C', 'T'};
+    exchange(app, sizeof(app), NULL);
+    run_cache = false;
+    CheckHead(0, combined);
+    CheckHead(7, stock);
+    run_cache = true;
+    assert(SplNandBootCharge() == ESP_OK && spl_nand_boot(false) == ESP_OK);
+    CheckHead(0, combined);
+    assert(SplNandBootCharge() == ESP_OK && spl_nand_boot(true) == ESP_OK);
+    uint8_t fel[PAGE_SIZE];
+    memset(fel, 0xff, sizeof(fel));
+    memcpy(fel, fel_spl_image, sizeof(fel_spl_image));
+    CheckHead(0, fel);
+    assert(SplNandBootCharge() == ESP_OK);
+#if CONFIG_BMC_FAST_SPI_SLAVE
+    passive_fel_pause_allowed = true;
+    assert(spl_nand_arm_fel_passive() == ESP_OK && !active);
+    passive_fel_pause_allowed = false;
+#else
+    uint8_t backup[] = {0x13, 0, 1, 0x80};
+    exchange(backup, sizeof(backup), NULL);
+    assert(cache_busy() && !cache_busy());
+    assert(active->tx_buffer == charge_frame);
+    assert(spl_nand_arm_fel_passive() == ESP_OK);
+    check_cache(charge);
+    CheckHead(0, fel);
+    assert(spl_nand_boot(false) == ESP_OK);
+    exchange(backup, sizeof(backup), NULL);
+    assert(cache_busy() && !cache_busy());
+    assert(active->tx_buffer == cache_frames[0]);
+    assert(spl_nand_arm_fel_passive() == ESP_OK);
+    check_cache(stock);
+    CheckHead(0, fel);
+#endif
+    memcpy(flash_data + SLOT_SIZE, flash_data, SLOT_SIZE);
+    assert(SplNandBootCharge() == ESP_OK && spl_nand_boot_recovery() == ESP_OK);
+    assert(!strstr(recovery_bootinfo_text, "\ncharge="));
+    uint8_t rescue[PAGE_SIZE];
+    ExpectedHead(rescue, flash_data + SLOT_SIZE, recovery_bootinfo_text);
+    CheckHead(0, rescue);
+    assert(spl_nand_boot(false) == ESP_OK);
+    CheckHead(0, combined);
+    assert(nvs_opens == opens && !memcmp(stock + BOOTINFO_OFFSET, bootinfo_text, BOOTINFO_SIZE));
+    puts("one-shot charge, eGON checksum, Logo, reset, FEL and rescue passed");
+}
+
 static void logo_pages(unsigned base_size)
 {
     static uint8_t asset[65536], combined[SLOT_SIZE], stock[SLOT_SIZE];
     for (unsigned i=0;i<sizeof(asset);i++) asset[i]=(uint8_t)(i*11+5);
     memset(stock,0xff,sizeof(stock)); memcpy(stock,flash_data,base_size);
-    strcpy(bootinfo_text, "platform=srgncity\nmodel=ArkEPassNext R0.6\nbmc_ble_mac=02:00:00:00:00:01\n");
+    strcpy(saved_model, "ArkEPassNext R0.6");
+    strcpy(saved_extra, "quiet init=/preinit -- test");
+    assert(bootinfo_init() == ESP_OK);
     memcpy(stock + BOOTINFO_OFFSET, bootinfo_text, BOOTINFO_SIZE);
-    for (unsigned i=0; i<BOOTINFO_SIZE; i+=4) bootinfo_sum += get_le32(stock+BOOTINFO_OFFSET+i);
     put_le32(stock+12, get_le32(stock+12) + bootinfo_sum);
     memcpy(combined,stock,sizeof(stock)); memcpy(combined+base_size,asset,sizeof(asset));
     boot_logo_info_t info = {.gzip_len=sizeof(asset),.egon_len=base_size+sizeof(asset)};
@@ -346,6 +449,7 @@ static void logo_pages(unsigned base_size)
     uint8_t read[]={0x13,0,0,0};
     exchange(read,sizeof(read),NULL); check_cache(stock);
     puts("virtual eGON crossing half-page, maximum asset, soft reset and independent ROM default copy passed");
+    CheckChargeBoot(stock, combined, asset, &info);
 }
 
 int main(int argc, char **argv)
@@ -365,7 +469,18 @@ int main(int argc, char **argv)
     for (unsigned i = 0; i < image_size; i += 4)
         checksum += get_le32(flash_data + i);
     put_le32(flash_data + 12, checksum);
-    if (argc>1 && !strcmp(argv[1],"logo")) { logo_pages(image_size); return 0; }
+    if (argc>1 && !strcmp(argv[1],"logo")) {
+        if (argc > 2) {
+            FILE *file = fopen(argv[2], "rb");
+            assert(file);
+            image_size = fread(flash_data, 1, SLOT_SIZE, file);
+            assert(feof(file) && image_size == get_le32(flash_data + 16));
+            assert(image_size >= PAGE_SIZE && image_size + BOOT_LOGO_MAX <= SLOT_SIZE);
+            fclose(file);
+        }
+        logo_pages(image_size);
+        return 0;
+    }
 
     if (argc > 1 && !strcmp(argv[1], "initial-reset")) {
         assert(spl_nand_prepare() == ESP_OK);
@@ -391,7 +506,9 @@ int main(int argc, char **argv)
         for(unsigned i=0;i<1024;i+=4) short_sum+=get_le32(flash_data+i);
         put_le32(flash_data+12,short_sum);
         assert(load_frames(0)==ESP_OK && cache_tags[0]==0 && cache_tags[1]==INVALID_PAGE);
-        assert(!memcmp(cache_frames[0]+HEADER_SIZE,flash_data,1024));
+        uint8_t head[PAGE_SIZE];
+        ExpectedHead(head, flash_data, bootinfo_text);
+        assert(!memcmp(cache_frames[0]+HEADER_SIZE,head,1024));
         for(unsigned i=1024;i<PAGE_SIZE;++i) assert(cache_frames[0][HEADER_SIZE+i]==0xff);
         puts("invalid image boundaries rejected; 1KiB image padded safely"); return 0;
     }

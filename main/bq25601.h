@@ -49,5 +49,6 @@ esp_err_t bq25601_set_otg(bool enable);
 esp_err_t bq25601_set_input_ma(unsigned ma);
 esp_err_t bq25601_read_config(bq25601_config_t *out);
 esp_err_t bq25601_read_status(bq25601_status_t *out);
+esp_err_t Bq25601ReadExternalPower(bool *present);
 const char *bq25601_chg_str(bq25601_chg_t chg);
 const char *bq25601_vbus_str(bq25601_vbus_t vbus);
