@@ -213,9 +213,12 @@ static bool start_advertising(bool slow)
 #endif
 }
 
-static bool want_slow_advertising(void)
+/* Callers hold state_lock. Read the security policy before entering the
+ * critical section: ble_sec_need_fast_adv() can block on the security mutex.
+ * Later policy changes set adv_dirty and are picked up by the next poll. */
+static bool want_slow_advertising(bool security_fast)
 {
-    if (cast.phase == WAIT_HID || cast.phase == RETURNING || ble_sec_need_fast_adv()) return false;
+    if (cast.phase == WAIT_HID || cast.phase == RETURNING || security_fast) return false;
     return adv_policy == ADV_SLOW || (adv_policy == ADV_AUTO && wifi_ap_active && !ap_fast_window);
 }
 
@@ -229,6 +232,7 @@ static void finish_advertising_update(bool retry)
 
 static void resume_advertising(bool reconnect)
 {
+    bool security_fast = ble_sec_need_fast_adv();
     TickType_t now = xTaskGetTickCount();
     portENTER_CRITICAL(&state_lock);
     if (reconnect && wifi_ap_active) {
@@ -237,7 +241,7 @@ static void resume_advertising(bool reconnect)
     }
     bool off = bmc_flight_mode() || adv_policy == ADV_OFF;
     bool start = !off && adv_synced && !adv_updating && connection == BLE_HS_CONN_HANDLE_NONE;
-    bool slow = want_slow_advertising();
+    bool slow = want_slow_advertising(security_fast);
     if (start) adv_updating = true;
     else if (!off) adv_pending = true;
     portEXIT_CRITICAL(&state_lock);
@@ -262,6 +266,7 @@ void ble_debug_poll_advertising(bool ap)
     static TickType_t previous_attempt;
     TickType_t now = xTaskGetTickCount();
     bool sec_dirty = ble_sec_take_adv_dirty();
+    bool security_fast = ble_sec_need_fast_adv();
     portENTER_CRITICAL(&state_lock);
     static bool was_flying;
     bool flying = bmc_flight_mode();
@@ -285,7 +290,7 @@ void ble_debug_poll_advertising(bool ap)
     bool update = adv_pending && adv_synced && !adv_updating && connection == BLE_HS_CONN_HANDLE_NONE &&
                   now - previous_attempt >= pdMS_TO_TICKS(100);
     bool off = bmc_flight_mode() || adv_policy == ADV_OFF;
-    bool slow = want_slow_advertising();
+    bool slow = want_slow_advertising(security_fast);
     bool payload_dirty = adv_payload_dirty;
     uint16_t applied_min = applied_adv_min;
     if (update) {
@@ -317,6 +322,7 @@ esp_err_t ble_debug_adv_command(const char *request, char *response, size_t capa
         snprintf(response, capacity, "use ble-adv auto|fast|slow|off or ble-adv-status");
         return ESP_ERR_INVALID_ARG;
     }
+    bool security_fast = ble_sec_need_fast_adv();
     portENTER_CRITICAL(&state_lock);
     if (change) {
         bool was_off = adv_policy == ADV_OFF;
@@ -325,7 +331,7 @@ esp_err_t ble_debug_adv_command(const char *request, char *response, size_t capa
     }
     automatic = adv_policy == ADV_AUTO;
     off = bmc_flight_mode() || adv_policy == ADV_OFF;
-    slow = want_slow_advertising();
+    slow = want_slow_advertising(security_fast);
     uint16_t applied_min = applied_adv_min, applied_max = applied_adv_max;
     bool connected = connection != BLE_HS_CONN_HANDLE_NONE;
     portEXIT_CRITICAL(&state_lock);
