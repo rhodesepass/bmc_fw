@@ -446,8 +446,9 @@ static void receive(uint64_t now)
                 result = 2;
             } else if (!command[12] || *end || !s || s > UINT32_MAX) {
                 result = 3;
+            } else if (!bmc_files_set_stream_session((uint32_t)s)) {
+                result = 2;
             } else {
-                bmc_files_set_stream_session((uint32_t)s);
                 snprintf(control_reply, CONTROL_REPLY_SIZE, "{\"stream\":\"open\",\"session\":%lu}", s);
                 result = 0;
             }

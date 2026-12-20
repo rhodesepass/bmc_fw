@@ -1279,7 +1279,34 @@ static void full_file_worker(void)
 }
 
 static uint32_t wifi_generation = 1;
-bool bmc_link_session_valid(uint32_t link) { return link == wifi_generation; }
+uint32_t bmc_link_ready_epoch(void) { return wifi_generation; }
+bool bmc_link_session_valid(uint32_t link) { return link && link == wifi_generation; }
+
+static void test_stream_link(void)
+{
+    fresh();
+    bmc_runtime_set_control(runtime_control);
+    transact(2, lifecycle.epoch);
+    bmc_files_allow(true);
+    wifi_generation = 0;
+    send_control("stream-open 77", lifecycle.epoch);
+    assert(response[5] == 2 && !bmc_files_stream_session());
+    wifi_generation = 3;
+    send_control("stream-open 77", lifecycle.epoch);
+    assert(!response[5] && bmc_files_stream_session() == 77);
+    wifi_generation = 4;
+    assert(!bmc_files_stream_session()); /* even before the cancel reaches the file lock */
+    send_control("stream-open 78", lifecycle.epoch);
+    assert(!response[5] && bmc_files_stream_session() == 78);
+    bmc_files_cancel_link(3);
+    assert(bmc_files_stream_session() == 78);
+    bmc_files_cancel_link(4);
+    assert(!bmc_files_stream_session());
+    wifi_generation = 1;
+    bmc_runtime_set_control(NULL);
+    puts("network change retires old receiver immediately, delayed cancel preserves new stream");
+}
+
 static void cancel_wifi_file(void)
 {
     delay_hook = NULL;
@@ -1669,6 +1696,7 @@ int main(void)
     test_failed_cut();
     test_dma_and_queue();
     test_runtime_control();
+    test_stream_link();
     test_boot_uart();
     test_file_channel();
     test_burst_channel();

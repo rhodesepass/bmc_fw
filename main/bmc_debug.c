@@ -563,8 +563,11 @@ static esp_err_t control_command(uint32_t ble_owner, const char *request, char *
     if (ble_owner && !strncmp(request, "display-hid ", 12))
         return ble_display_input(request, ble_owner, response, capacity);
     bool display = !strcmp(request, "display-start");
+    uint32_t link = 0;
     if (display || !strcmp(request, "display-status")) {
         if (!ble_owner || ble_owner != ble_debug_connection_id()) return ESP_ERR_INVALID_STATE;
+        link = bmc_link_managed_epoch(ble_owner);
+        if (!link) return ESP_ERR_INVALID_STATE;
         bool ready = bmc_files_stream_session() != 0;
         if (ready || !display) {
             snprintf(response, capacity, "%s", ready ? "ready" : "idle");
@@ -572,14 +575,16 @@ static esp_err_t control_command(uint32_t ble_owner, const char *request, char *
         }
     }
     if (display || !strcmp(request, "app-poweroff")) {
-        const char *path = display ? "/" : "/poweroff";
-        uint32_t query[11] = {0x31534645u, ((display ? 18u : 16u) << 16) | 1u,
+        /* Never ask an older file service to start an unbound receiver. */
+        char path[24] = "/poweroff";
+        if (display) snprintf(path, sizeof(path), "/managed/%08lx", (unsigned long)link);
+        uint32_t query[14] = {0x31534645u, ((display ? 18u : 16u) << 16) | 1u,
                               esp_random() | 1u, 0, 0, 0, 0, strlen(path)};
         memcpy(query + 8, path, query[7]);
         uint8_t *reply;
         size_t length;
         esp_err_t err = app_ota_pending() ? ESP_ERR_INVALID_STATE :
-            bmc_files_acquire((const uint8_t *)query, 32 + query[7], &reply, &length);
+            bmc_files_link_acquire(link, (const uint8_t *)query, 32 + query[7], &reply, &length);
         if (err == ESP_OK) {
             uint32_t header[8];
             if (length != sizeof(header)) err = ESP_ERR_INVALID_RESPONSE;

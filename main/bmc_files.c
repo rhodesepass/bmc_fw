@@ -35,7 +35,7 @@ static bool busy, completed, cancelled;
 static SemaphoreHandle_t changed;
 static uint32_t file_epoch, owner_link;
 static bool file_allowed;
-static uint32_t stream_session;
+static uint32_t stream_session, stream_link;
 #define BURST_CHUNKS ((BMC_FILES_BURST_SIZE + BMC_FILES_BURST_CHUNK - 1) / BMC_FILES_BURST_CHUNK)
 static struct {
     const uint8_t *request;
@@ -72,19 +72,25 @@ void bmc_files_allow(bool allowed)
     if (stop) bmc_files_cancel();
 }
 
-void bmc_files_set_stream_session(uint32_t session)
+bool bmc_files_set_stream_session(uint32_t session)
 {
     portENTER_CRITICAL(&lock);
-    bool stop = stream_session && stream_session != session;
-    stream_session = file_allowed ? session : 0;
+    /* Bind an open receiver to the network it actually opened on. Link
+     * invalidation takes this lock only after publishing the new epoch. */
+    uint32_t link = session && file_allowed ? bmc_link_ready_epoch() : 0;
+    bool stop = stream_session && (stream_session != session || stream_link != link);
+    stream_session = link ? session : 0;
+    stream_link = link;
     portEXIT_CRITICAL(&lock);
     if (stop || !session) bmc_files_cancel();
+    return !session || link != 0;
 }
 
 uint32_t bmc_files_stream_session(void)
 {
     portENTER_CRITICAL(&lock);
-    uint32_t session = file_allowed ? stream_session : 0;
+    uint32_t session = file_allowed && stream_session && bmc_link_session_valid(stream_link) ?
+                       stream_session : 0;
     portEXIT_CRITICAL(&lock);
     return session;
 }
@@ -110,6 +116,7 @@ esp_err_t bmc_files_init(void)
 void bmc_files_cancel_link(uint32_t link)
 {
     portENTER_CRITICAL(&lock);
+    if (link && stream_link == link) stream_session = stream_link = 0;
     if (link && (!busy || owner_link != link)) {
         portEXIT_CRITICAL(&lock);
         return;

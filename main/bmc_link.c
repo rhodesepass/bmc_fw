@@ -253,6 +253,14 @@ static wifi_access_t authorized(httpd_req_t *req, uint32_t *epoch)
     return access;
 }
 
+uint32_t bmc_link_ready_epoch(void)
+{
+    portENTER_CRITICAL(&state_lock);
+    uint32_t epoch = active && ready ? generation : 0;
+    portEXIT_CRITICAL(&state_lock);
+    return epoch;
+}
+
 bool bmc_link_session_valid(uint32_t epoch)
 {
     portENTER_CRITICAL(&state_lock);
@@ -908,6 +916,19 @@ static bool stream_sock_send(httpd_req_t *req, int fd, const uint8_t *data, size
 #endif
 
 static uint32_t display_owner;
+
+static uint32_t managed_epoch_locked(void)
+{
+    return active && ready && ap_mode && ap_owner && ap_owner_epoch == generation ? generation : 0;
+}
+
+uint32_t bmc_link_managed_epoch(uint32_t owner)
+{
+    portENTER_CRITICAL(&state_lock);
+    uint32_t epoch = owner == ap_owner ? managed_epoch_locked() : 0;
+    portEXIT_CRITICAL(&state_lock);
+    return epoch;
+}
 
 bool bmc_link_move_ap_owner(uint32_t previous, uint32_t next, bool require_stream)
 {
@@ -1767,6 +1788,7 @@ static void status_json(char *response, size_t capacity)
     esp_err_t error;
     portENTER_CRITICAL(&state_lock);
     enabled = active; usable = ready; ap = ap_mode; error = last_error;
+    uint32_t managed_epoch = managed_epoch_locked();
     const char *phase = sta_phase;
     unsigned reason = sta_disconnect_reason;
     struct file_failure files = file_failure;
@@ -1783,19 +1805,19 @@ static void status_json(char *response, size_t capacity)
     if (enabled && !ap && !usable)
         snprintf(sta_diag, sizeof(sta_diag), ",\"sta_phase\":\"%s\",\"disconnect_reason\":%u", phase, reason);
     int used = snprintf(response, capacity,
-        "{\"mode\":\"%s\",\"state\":\"%s\",\"ssid\":\"%s\",\"ip\":\"%s\",\"url\":\"%s%s\",\"token\":\"%s\",\"ap_password\":\"%s\",\"error\":%d%s,\"heap_free\":%lu,\"heap_largest\":%lu,\"file_io\":[%lu,\"%s\",%d,%d,%u]}",
+        "{\"mode\":\"%s\",\"state\":\"%s\",\"ssid\":\"%s\",\"ip\":\"%s\",\"url\":\"%s%s\",\"token\":\"%s\",\"ap_password\":\"%s\",\"error\":%d,\"managed_epoch\":\"%08lx\"%s,\"heap_free\":%lu,\"heap_largest\":%lu,\"file_io\":[%lu,\"%s\",%d,%d,%u]}",
         enabled ? (ap ? "ap" : "sta") : "off", !enabled ? "off" : usable ? "ready" : error ? "error" : "connecting",
         escaped, usable ? address : "", usable ? "http://" : "", usable ? address : "",
-        usable ? secret : "", enabled && ap ? password : "", (int)error, sta_diag,
+        usable ? secret : "", enabled && ap ? password : "", (int)error, (unsigned long)managed_epoch, sta_diag,
         (unsigned long)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
         (unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
         (unsigned long)files.count, files.stage, files.code, files.socket_errno, (unsigned)files.remaining);
     if (used < 0 || (size_t)used >= capacity) {
         snprintf(response, capacity,
-            "{\"mode\":\"%s\",\"state\":\"%s\",\"ssid\":\"%s\",\"ip\":\"%s\",\"url\":\"%s%s\",\"token\":\"%s\",\"ap_password\":\"%s\",\"error\":%d}",
+            "{\"mode\":\"%s\",\"state\":\"%s\",\"ssid\":\"%s\",\"ip\":\"%s\",\"url\":\"%s%s\",\"token\":\"%s\",\"ap_password\":\"%s\",\"error\":%d,\"managed_epoch\":\"%08lx\"}",
             enabled ? (ap ? "ap" : "sta") : "off", !enabled ? "off" : usable ? "ready" : error ? "error" : "connecting",
             escaped, usable ? address : "", usable ? "http://" : "", usable ? address : "",
-            usable ? secret : "", enabled && ap ? password : "", (int)error);
+            usable ? secret : "", enabled && ap ? password : "", (int)error, (unsigned long)managed_epoch);
     }
 }
 

@@ -32,7 +32,7 @@ enum {
 esp_err_t bmc_files_init(void);
 void bmc_files_epoch(uint32_t epoch);
 void bmc_files_allow(bool allowed);
-void bmc_files_set_stream_session(uint32_t session);
+bool bmc_files_set_stream_session(uint32_t session);
 uint32_t bmc_files_stream_session(void);
 bool bmc_files_activity(bool *streaming);
 bool bmc_files_spi_done(const uint8_t *data, size_t bits, const uint8_t **next);

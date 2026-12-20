@@ -110,7 +110,7 @@ static uint8_t leased_storage[BMC_FILES_HEADROOM + BMC_FILES_SIZE + BMC_FILES_TA
 static uint32_t cancelled_link;
 void bmc_files_cancel_link(uint32_t link) { assert(link); cancelled_link = link; }
 bool app_ota_pending(void) { return false; }
-void bmc_files_set_stream_session(uint32_t session) { fake_stream_session = session; }
+bool bmc_files_set_stream_session(uint32_t session) { fake_stream_session = session; return true; }
 uint32_t bmc_files_stream_session(void) { return fake_stream_session; }
 esp_err_t bmc_files_link_call(uint32_t link, const uint8_t *data, size_t length, uint8_t *reply, size_t *capacity)
 {
@@ -636,6 +636,13 @@ static void test_owned_hotspot(void)
     fake_ip=1;
     event(NULL,WIFI_EVENT,WIFI_EVENT_AP_START,NULL);
     assert(ready && !strcmp(ssid,"ePass-0223456789ab") && ap_key_commits==1);
+    uint32_t managed = bmc_link_managed_epoch(7);
+    assert(managed && managed == generation && !bmc_link_managed_epoch(8));
+    assert(bmc_link_ready_epoch() == managed);
+    char field[48];
+    snprintf(field, sizeof(field), "\"managed_epoch\":\"%08lx\"", (unsigned long)managed);
+    status_json(response, sizeof(response));
+    assert(strstr(response, field));
     strcpy(first_token, token);
     strcpy(first_password, ap_password);
     uint32_t epoch=generation;
@@ -643,6 +650,7 @@ static void test_owned_hotspot(void)
     display_owner = 7;
     assert(!bmc_link_move_ap_owner(6, 8, true));
     assert(bmc_link_move_ap_owner(7, 8, true));
+    assert(bmc_link_managed_epoch(8) == managed && !bmc_link_managed_epoch(7));
     assert(bmc_link_display_owner() == 8 && generation == epoch && !strcmp(token, first_token));
     display_owner = 0;
     assert(bmc_link_move_ap_owner(8, 7, false) && !bmc_link_display_owner());
@@ -680,6 +688,8 @@ static void test_owned_hotspot(void)
     assert(!strcmp(first_password,ap_password) && !strcmp(ssid,"ePass-0223456789ab") &&
            strcmp(first_token,token) && ap_key_commits==1);
     assert(bmc_link_ble_command(9,"wifi-stop-owned",response,sizeof(response))==ESP_OK && !active);
+    assert(!bmc_link_managed_epoch(9) && strstr(response, "\"managed_epoch\":\"00000000\""));
+    assert(!bmc_link_ready_epoch());
     assert(bmc_link_ble_command(9,"wifi-ap-owned",response,sizeof(response))==ESP_OK);
     bmc_link_poll_owner(0);
     assert(bmc_link_command("wifi-ap",response,sizeof(response))==ESP_OK);
