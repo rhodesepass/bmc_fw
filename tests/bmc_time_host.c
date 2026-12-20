@@ -10,7 +10,7 @@ static unsigned writes;
 static uint8_t policy;
 static bool namespace_exists;
 static bool policy_exists;
-static bool reject_commit;
+static bool reject_commit, reject_read;
 
 esp_reset_reason_t esp_reset_reason(void) { return reset_reason; }
 uint32_t esp_random(void) { return 1234; }
@@ -37,6 +37,7 @@ esp_err_t nvs_open(const char *name, int mode, nvs_handle_t *handle)
 esp_err_t nvs_get_u8(nvs_handle_t handle, const char *key, uint8_t *value)
 {
     assert(handle == NVS_READONLY && !strcmp(key, "automatic"));
+    if (reject_read) return ESP_FAIL;
     if (!policy_exists) return ESP_ERR_NVS_NOT_FOUND;
     *value = policy;
     return ESP_OK;
@@ -99,5 +100,17 @@ int main(void)
     bmc_time_init();
     command("time-status", ESP_OK, "0 1 480 0 0");
     assert(writes == 3);
+    policy = 0;
+    reject_read = true;
+    bmc_time_init();
+    reject_read = false;
+    reject_commit = true;
+    command("time-policy 1", ESP_FAIL, NULL);
+    reject_commit = false;
+    command("time-policy 1", ESP_OK, "applied");
+    assert(policy == 1);
+    bmc_time_init();
+    command("time-status", ESP_OK, "0 1 480 0 0");
+    puts("read error followed by same-policy retry persisted");
     return 0;
 }

@@ -490,13 +490,18 @@
   }
   async function confirmRecovery() {
     const command = state.recovery;
+    const epoch = state.epoch;
+    if (!state.connected || state.expectedDisconnect) return;
+    const waiting = () => state.epoch === epoch && state.connected && state.expectedDisconnect;
     $('recoveryConfirm').disabled = true;
     state.expectedDisconnect = true; updateControls();
     try {
       const reply = await control(command, { recovery: true });
+      if (!waiting()) return;
       notice(`${reply} 请保留下面的电脑操作步骤。`, 'warn');
-      setTimeout(() => { if (state.connected && state.expectedDisconnect) { state.expectedDisconnect = false; updateControls(); notice('设备仍在线，不能确认已进入下载模式；请刷新状态。', 'warn'); } }, 6000);
+      setTimeout(() => { if (waiting()) { state.expectedDisconnect = false; updateControls(); notice('设备仍在线，不能确认已进入下载模式；请刷新状态。', 'warn'); } }, 6000);
     } catch (error) {
+      if (!waiting()) return;
       state.expectedDisconnect = false; updateControls();
       $('recoveryConfirm').disabled = !state.connected; report(error);
     }

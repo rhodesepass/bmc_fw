@@ -61,7 +61,9 @@ void ble_store_config_init(void);
 static enum { ADV_AUTO, ADV_FAST, ADV_SLOW, ADV_OFF } adv_policy;
 #define AP_FAST_ADV_MS 30000
 static bool adv_pending, adv_synced, adv_updating, wifi_ap_active;
-static bool adv_payload_dirty;
+static bool adv_payload_dirty, sync_retry;
+static bool stop_started;
+static TickType_t sync_failed_at;
 static bool ap_fast_window;
 static TickType_t ap_fast_since;
 static uint16_t applied_adv_min, applied_adv_max;
@@ -211,9 +213,12 @@ static bool start_advertising(bool slow)
 #endif
 }
 
-static bool want_slow_advertising(void)
+/* Callers hold state_lock. Read the security policy before entering the
+ * critical section: ble_sec_need_fast_adv() can block on the security mutex.
+ * Later policy changes set adv_dirty and are picked up by the next poll. */
+static bool want_slow_advertising(bool security_fast)
 {
-    if (cast.phase == WAIT_HID || cast.phase == RETURNING || ble_sec_need_fast_adv()) return false;
+    if (cast.phase == WAIT_HID || cast.phase == RETURNING || security_fast) return false;
     return adv_policy == ADV_SLOW || (adv_policy == ADV_AUTO && wifi_ap_active && !ap_fast_window);
 }
 
@@ -227,6 +232,7 @@ static void finish_advertising_update(bool retry)
 
 static void resume_advertising(bool reconnect)
 {
+    bool security_fast = ble_sec_need_fast_adv();
     TickType_t now = xTaskGetTickCount();
     portENTER_CRITICAL(&state_lock);
     if (reconnect && wifi_ap_active) {
@@ -235,18 +241,32 @@ static void resume_advertising(bool reconnect)
     }
     bool off = bmc_flight_mode() || adv_policy == ADV_OFF;
     bool start = !off && adv_synced && !adv_updating && connection == BLE_HS_CONN_HANDLE_NONE;
-    bool slow = want_slow_advertising();
+    bool slow = want_slow_advertising(security_fast);
     if (start) adv_updating = true;
     else if (!off) adv_pending = true;
     portEXIT_CRITICAL(&state_lock);
     if (start) finish_advertising_update(!start_advertising(slow));
 }
 
+static bool poll_sync(void)
+{
+    TickType_t now = xTaskGetTickCount();
+    portENTER_CRITICAL(&state_lock);
+    bool ready = adv_synced;
+    bool retry = sync_retry && !stop_started && now - sync_failed_at >= pdMS_TO_TICKS(250);
+    if (retry) sync_retry = false;
+    portEXIT_CRITICAL(&state_lock);
+    if (retry) ble_hs_sched_reset(BLE_HS_EUNKNOWN);
+    return ready;
+}
+
 void ble_debug_poll_advertising(bool ap)
 {
+    (void)poll_sync();
     static TickType_t previous_attempt;
     TickType_t now = xTaskGetTickCount();
     bool sec_dirty = ble_sec_take_adv_dirty();
+    bool security_fast = ble_sec_need_fast_adv();
     portENTER_CRITICAL(&state_lock);
     static bool was_flying;
     bool flying = bmc_flight_mode();
@@ -270,7 +290,7 @@ void ble_debug_poll_advertising(bool ap)
     bool update = adv_pending && adv_synced && !adv_updating && connection == BLE_HS_CONN_HANDLE_NONE &&
                   now - previous_attempt >= pdMS_TO_TICKS(100);
     bool off = bmc_flight_mode() || adv_policy == ADV_OFF;
-    bool slow = want_slow_advertising();
+    bool slow = want_slow_advertising(security_fast);
     bool payload_dirty = adv_payload_dirty;
     uint16_t applied_min = applied_adv_min;
     if (update) {
@@ -302,6 +322,7 @@ esp_err_t ble_debug_adv_command(const char *request, char *response, size_t capa
         snprintf(response, capacity, "use ble-adv auto|fast|slow|off or ble-adv-status");
         return ESP_ERR_INVALID_ARG;
     }
+    bool security_fast = ble_sec_need_fast_adv();
     portENTER_CRITICAL(&state_lock);
     if (change) {
         bool was_off = adv_policy == ADV_OFF;
@@ -310,7 +331,7 @@ esp_err_t ble_debug_adv_command(const char *request, char *response, size_t capa
     }
     automatic = adv_policy == ADV_AUTO;
     off = bmc_flight_mode() || adv_policy == ADV_OFF;
-    slow = want_slow_advertising();
+    slow = want_slow_advertising(security_fast);
     uint16_t applied_min = applied_adv_min, applied_max = applied_adv_max;
     bool connected = connection != BLE_HS_CONN_HANDLE_NONE;
     portEXIT_CRITICAL(&state_lock);
@@ -753,7 +774,7 @@ static int access_file(uint16_t conn, uint16_t attr, struct ble_gatt_access_ctxt
     f->state = FILE_WORKING;
     file_worker_busy = true;
     portEXIT_CRITICAL(&state_lock);
-    debug_job_t job = {.file = f};
+    debug_job_t job = {.file = f, .connection_id = serial};
     if (xQueueSend(jobs, &job, 0) == pdTRUE) return 0;
     portENTER_CRITICAL(&state_lock);
     f->state = FILE_FAILED;
@@ -762,11 +783,15 @@ static int access_file(uint16_t conn, uint16_t attr, struct ble_gatt_access_ctxt
     return BLE_ATT_ERR_INSUFFICIENT_RES;
 }
 
-static void run_file_job(ble_file_t *f)
+static void run_file_job(ble_file_t *f, uint32_t owner)
 {
+    portENTER_CRITICAL(&state_lock);
+    bool current = connection != BLE_HS_CONN_HANDLE_NONE &&
+                   connection_serial == owner && file_session == f;
+    portEXIT_CRITICAL(&state_lock);
     uint8_t *reply;
     size_t size = 0;
-    esp_err_t rc = app_ota_pending() ? ESP_ERR_INVALID_STATE :
+    esp_err_t rc = !current || app_ota_pending() ? ESP_ERR_INVALID_STATE :
         bmc_files_acquire(f->data, f->total, &reply, &size);
     if (rc == ESP_OK) {
         if (size < 32 || size > sizeof(f->data) || memcmp(f->data, reply, 12)) rc = ESP_ERR_INVALID_RESPONSE;
@@ -963,9 +988,9 @@ static void worker_task(void *arg)
             xSemaphoreGive(auth_done);
             continue;
         }
-        if (job.file) { run_file_job(job.file); continue; }
+        if (job.file) { run_file_job(job.file, job.connection_id); continue; }
         if (!job.control) {
-            esp_err_t rc = callbacks.uart_write(job.data, job.len);
+            esp_err_t rc = callbacks.uart_write(job.connection_id, job.data, job.len);
             if (rc != ESP_OK) {
                 portENTER_CRITICAL(&state_lock);
                 ++dropped;
@@ -995,17 +1020,25 @@ static void worker_task(void *arg)
 
 static void on_sync(void)
 {
-    if (ble_hs_util_ensure_addr(0) || ble_hs_id_infer_auto(0, &own_addr_type)) return;
+    if (ble_hs_util_ensure_addr(0) || ble_hs_id_infer_auto(0, &own_addr_type)) goto failed;
     /* Keep the system's HID bond on the public address. Management must never reuse its GATT cache. */
     uint8_t addr[32];
-    if (!ble_crypto_sha256(device_bt_mac, sizeof(device_bt_mac), addr)) return;
+    if (!ble_crypto_sha256(device_bt_mac, sizeof(device_bt_mac), addr)) goto failed;
     addr[5] |= 0xc0;
-    if (ble_hs_id_set_rnd(addr) || ble_gatts_find_svc(&hid_uuid.u, &hid_service)) return;
+    if (ble_hs_id_set_rnd(addr) || ble_gatts_find_svc(&hid_uuid.u, &hid_service)) goto failed;
     portENTER_CRITICAL(&state_lock);
     cast.phase = HIDDEN;
+    sync_retry = false;
     adv_synced = true;
     portEXIT_CRITICAL(&state_lock);
     resume_advertising(false);
+    return;
+failed:
+    portENTER_CRITICAL(&state_lock);
+    adv_synced = false;
+    sync_retry = true;
+    sync_failed_at = xTaskGetTickCount();
+    portEXIT_CRITICAL(&state_lock);
 }
 
 static void on_reset(int reason)
@@ -1094,6 +1127,13 @@ esp_err_t ble_debug_init(const ble_debug_callbacks_t *cb)
         goto fail;
     }
     nimble_port_freertos_init(host_task);
+    /* Keep the boot counter armed until the asynchronous address and GATT
+     * setup succeeds. The caller restarts on timeout, reclaiming both tasks. */
+    TickType_t started = xTaskGetTickCount();
+    while (!poll_sync()) {
+        if (xTaskGetTickCount() - started >= pdMS_TO_TICKS(2000)) return ESP_ERR_TIMEOUT;
+        vTaskDelay(1);
+    }
     return ESP_OK;
 fail:
     vQueueDelete(jobs);
@@ -1103,16 +1143,19 @@ fail:
     return rc;
 }
 
-static bool stop_started;
 static esp_err_t stop_result = ESP_ERR_NOT_FINISHED;
+static bool host_stopped;
 
 static void stop_task(void *arg)
 {
     (void)arg;
-    int rc = nimble_port_stop();
+    int rc = host_stopped ? 0 : nimble_port_stop();
     esp_err_t result = ESP_FAIL;
     if (!rc) {
-        reset_state();
+        if (!host_stopped) {
+            reset_state();
+            host_stopped = true;
+        }
         /* Deep sleep resets the host; freeing its pools here can abort on outstanding blocks. */
         result = esp_bt_controller_disable();
     }
@@ -1126,17 +1169,25 @@ esp_err_t ble_debug_stop(void)
 {
     if (!jobs) return ESP_OK;
     /* NimBLE waits on its host task; keep the power manager's watchdog alive. */
-    if (!stop_started) {
-        portENTER_CRITICAL(&state_lock);
+    portENTER_CRITICAL(&state_lock);
+    bool start = !stop_started;
+    if (start) {
+        stop_started = true;
+        stop_result = ESP_ERR_NOT_FINISHED;
         adv_synced = false;
         adv_pending = false;
+    }
+    portEXIT_CRITICAL(&state_lock);
+    if (start && xTaskCreate(stop_task, "ble_stop", 4096, NULL, 4, NULL) != pdPASS) {
+        portENTER_CRITICAL(&state_lock);
+        stop_started = false;
         portEXIT_CRITICAL(&state_lock);
-        if (xTaskCreate(stop_task, "ble_stop", 4096, NULL, 4, NULL) != pdPASS)
-            return ESP_ERR_NO_MEM;
-        stop_started = true;
+        return ESP_ERR_NO_MEM;
     }
     portENTER_CRITICAL(&state_lock);
     esp_err_t result = stop_result;
+    /* Report a completed failure once. The next sleep poll can retry. */
+    if (result != ESP_ERR_NOT_FINISHED && result != ESP_OK) stop_started = false;
     portEXIT_CRITICAL(&state_lock);
     return result;
 }

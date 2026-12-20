@@ -10,7 +10,8 @@ typedef struct { int baud_rate, data_bits, parity, stop_bits, flow_ctrl, source_
 typedef struct { int uart_write, command; } ble_debug_callbacks_t;
 typedef struct { uint32_t custom[4]; } rtc_retain_mem_t;
 static rtc_retain_mem_t rtc;
-static int restarts, rom_requests, pm_error, task_error;
+static int restarts, rom_requests, pm_error, task_error, ble_error_injected;
+#define ESP_ERR_TIMEOUT 0x107
 static int prepare_error, start_error, tasks, fel_calls;
 static int control_lock, uart_default_divider, spi_error;
 static int64_t normal_boot_started_ms;
@@ -75,7 +76,7 @@ static int boots, rescues;
 #define spl_nand_prepare() prepare_error
 #define uart_input 0
 #define control_command 0
-#define ble_debug_init(callbacks) ((void)(callbacks), ESP_OK)
+#define ble_debug_init(callbacks) ((void)(callbacks), ble_error_injected)
 #define bmc_pm_radio_ready() pm_error
 #define bmc_runtime_resume_key_boot() ((void)0)
 #define xTaskCreate(...) (tasks++, !task_error)
@@ -102,6 +103,9 @@ static int attempt(bmc_boot_t boot)
 
 int main(void)
 {
+    ble_error_injected = ESP_ERR_TIMEOUT;
+    assert(attempt(BMC_BOOT_DEFAULT) == ESP_ERR_TIMEOUT && restarts == 1 && !tasks && !fel_calls);
+    ble_error_injected = restarts = 0;
     for (bmc_boot_t boot = BMC_BOOT_KEY; boot <= BMC_BOOT_CHARGE; ++boot) {
         rtc.custom[0] = bmc_recovery_encode_pair(2, 1);
         bmc_sleep_retain_key(rtc.custom, 42);

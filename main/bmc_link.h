@@ -17,6 +17,8 @@ void bmc_link_invalidate(void);
 bool bmc_link_ap_active(void);
 bool bmc_link_active(void);
 
+uint32_t bmc_link_ready_epoch(void);
 bool bmc_link_session_valid(uint32_t epoch);
 uint32_t bmc_link_display_owner(void);
+uint32_t bmc_link_managed_epoch(uint32_t owner);
 bool bmc_link_move_ap_owner(uint32_t previous, uint32_t next, bool require_stream);

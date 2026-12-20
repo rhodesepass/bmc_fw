@@ -99,6 +99,7 @@ static int log_output(const char *format, va_list args)
 static void replay(struct history *h)
 {
     portENTER_CRITICAL(&lock);
+    if (h->cursor < h->first) h->lost += h->first - h->cursor;
     h->cursor = h->first;
     portEXIT_CRITICAL(&lock);
 }
@@ -229,10 +230,10 @@ static esp_err_t persist_mode(bool fel)
     return err;
 }
 
-static esp_err_t uart_input(const uint8_t *bytes, size_t len)
+static esp_err_t uart_input(uint32_t connection_id, const uint8_t *bytes, size_t len)
 {
     xSemaphoreTake(control_lock, portMAX_DELAY);
-    esp_err_t err = sleep_preparing ? ESP_ERR_INVALID_STATE :
+    esp_err_t err = sleep_preparing || connection_id != ble_debug_connection_id() ? ESP_ERR_INVALID_STATE :
         (uart_write_bytes(UART_NUM_0, bytes, len) == (int)len ? ESP_OK : ESP_FAIL);
     xSemaphoreGive(control_lock);
     return err;
@@ -327,7 +328,7 @@ static esp_err_t run_command(uint32_t ble_owner, const char *request, char *resp
         int rc = ble_sec_command(ble_owner != 0, ble_owner,
                                  (uint64_t)(esp_timer_get_time() / 1000),
                                  request, response, capacity, &disc);
-        if (rc == 0 && disc) {
+        if (disc) {
             portENTER_CRITICAL(&lock);
             disconnect_at_us = esp_timer_get_time() + 250000;
             portEXIT_CRITICAL(&lock);
@@ -452,8 +453,18 @@ static esp_err_t run_command(uint32_t ble_owner, const char *request, char *resp
             held = true;
             app_ota_normal_boot();
             err = bmc_runtime_power_on();
-            if (err == ESP_OK)
+            if (err == ESP_OK) {
                 err = fel ? spl_nand_enter_fel() : spl_nand_boot(false);
+#ifdef EPASS_DISPLAY_RESCUE
+                if (!fel && err != ESP_OK) {
+                    /* BootImage may have already paused SPI with RESET asserted. */
+                    esp_err_t rescue = bmc_debug_enter_rescue("boot_failed");
+                    snprintf(response, capacity, "%s: %s; rescue: %s", request,
+                             esp_err_to_name(err), esp_err_to_name(rescue));
+                    return err;
+                }
+#endif
+            }
             spi_error = err;
             if (err == ESP_OK) {
                 held = false;
@@ -546,8 +557,11 @@ static esp_err_t control_command(uint32_t ble_owner, const char *request, char *
     if (ble_owner && !strncmp(request, "display-hid ", 12))
         return ble_display_input(request, ble_owner, response, capacity);
     bool display = !strcmp(request, "display-start");
+    uint32_t link = 0;
     if (display || !strcmp(request, "display-status")) {
         if (!ble_owner || ble_owner != ble_debug_connection_id()) return ESP_ERR_INVALID_STATE;
+        link = bmc_link_managed_epoch(ble_owner);
+        if (!link) return ESP_ERR_INVALID_STATE;
         bool ready = bmc_files_stream_session() != 0;
         if (ready || !display) {
             snprintf(response, capacity, "%s", ready ? "ready" : "idle");
@@ -555,14 +569,16 @@ static esp_err_t control_command(uint32_t ble_owner, const char *request, char *
         }
     }
     if (display || !strcmp(request, "app-poweroff")) {
-        const char *path = display ? "/" : "/poweroff";
-        uint32_t query[11] = {0x31534645u, ((display ? 18u : 16u) << 16) | 1u,
+        /* Never ask an older file service to start an unbound receiver. */
+        char path[24] = "/poweroff";
+        if (display) snprintf(path, sizeof(path), "/managed/%08lx", (unsigned long)link);
+        uint32_t query[14] = {0x31534645u, ((display ? 18u : 16u) << 16) | 1u,
                               esp_random() | 1u, 0, 0, 0, 0, strlen(path)};
         memcpy(query + 8, path, query[7]);
         uint8_t *reply;
         size_t length;
         esp_err_t err = app_ota_pending() ? ESP_ERR_INVALID_STATE :
-            bmc_files_acquire((const uint8_t *)query, 32 + query[7], &reply, &length);
+            bmc_files_link_acquire(link, (const uint8_t *)query, 32 + query[7], &reply, &length);
         if (err == ESP_OK) {
             uint32_t header[8];
             if (length != sizeof(header)) err = ESP_ERR_INVALID_RESPONSE;

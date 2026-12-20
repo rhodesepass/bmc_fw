@@ -29,7 +29,8 @@ static bat_gauge_snapshot_t sample_load(unsigned mv, int pwm, unsigned flags)
     voltage_mv = mv;
     now_us += 2000000;
     bat_gauge_snapshot_t s;
-    assert(bat_gauge_update(&s, pwm, flags) == ESP_OK);
+    esp_err_t expected = mv < 1800 || mv > 4700 ? ESP_ERR_INVALID_RESPONSE : ESP_OK;
+    assert(bat_gauge_update(&s, pwm, flags) == expected);
     return s;
 }
 
@@ -192,6 +193,7 @@ int main(int argc, char **argv)
 
     assert(bat_gauge_init() == ESP_OK);
     assert(!sample(0).valid);
+    assert(!sample(1700).valid && !sample(4701).valid);
     assert(sample(3613).soc_pct == 50);
     for (int i = 0; i < 240; ++i) sample(3000);
     assert(sample(3000).soc_pct == 0);

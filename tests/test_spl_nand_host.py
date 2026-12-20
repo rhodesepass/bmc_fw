@@ -26,6 +26,10 @@ class SplNandHostTests(unittest.TestCase):
             header = root / name
             header.parent.mkdir(parents=True, exist_ok=True)
             header.write_text('#include "esp_idf_stub.h"\n')
+        debug = (TESTS.parent / "main/bmc_debug.c").read_text()
+        (root / "manual_boot.h").write_text(
+            debug[debug.index('        bool fel = !strcmp(request, "fel")'):
+                  debug.index('    }\n#ifdef EPASS_DISPLAY_RESCUE\n    else if (!strcmp(request, "rescue-bridge")')])
         cls.binary = root / "spl_nand_host"
         result = subprocess.run([
             "cc", "-std=c11", "-Wall", "-Wextra", "-Werror",
@@ -41,13 +45,17 @@ class SplNandHostTests(unittest.TestCase):
         subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
                         "-DCONFIG_BMC_FAST_SPI_SLAVE=1", "-I", str(root), "-I", str(TESTS),
                         str(TESTS / "spl_nand_host.c"), "-o", str(binary)], check=True)
-        for mode in ([], ["52-pages"], ["bad-checksum"], ["bad-size"], ["runtime-wide"], ["trace"], ["logo"], ["initial-reset"]):
+        for mode in ([], ["52-pages"], ["bad-checksum"], ["bad-size"], ["runtime-wide"], ["trace"], ["logo"], ["initial-reset"], ["rescue-nvs"], ["manual-failure"]):
             subprocess.run([str(binary), *mode], check=True)
         if image := os.getenv("EPASS_SRGNBOOT_IMAGE"):
             subprocess.run([binary, "logo", image], check=True)
 
     def test_reuse_asserted_reset_only_on_first_normal_boot(self):
         subprocess.run([str(self.binary), "initial-reset"], check=True)
+
+    def test_rescue_after_failure(self):
+        for mode in ("rescue-nvs", "manual-failure"):
+            subprocess.run([self.binary, mode], check=True)
 
     def test_trace_is_allocated_on_demand(self):
         subprocess.run([str(self.binary), "trace"], check=True)

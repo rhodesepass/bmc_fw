@@ -168,6 +168,21 @@ async def rescue_download(client, args):
     print_download_command(port)
 
 
+async def stop_notifications(client, targets, primary=None):
+    failure = None
+    for target in targets:
+        try:
+            if client.is_connected:
+                await client.stop_notify(target)
+        except Exception as error:
+            if failure is None:
+                failure = error
+            if primary is not None and hasattr(primary, "add_note"):
+                primary.add_note(f"BLE unsubscribe failed: {error}")
+    if failure is not None and primary is None:
+        raise failure
+
+
 async def stream(client, kind, replay=True, duration=None, output=None):
     target = UART_TX if kind == "console" else LOG
     sink = open(output, "ab", buffering=0) if output else sys.stdout.buffer
@@ -201,8 +216,10 @@ async def stream(client, kind, replay=True, duration=None, output=None):
         stop.set()
 
     tasks = []
+    notified = []
     try:
         await client.start_notify(target, receive)
+        notified.append(target)
         if replay:
             print(await command(client, "uart-replay" if kind == "console" else "log-replay"), file=sys.stderr)
         if kind == "console" and sys.stdin.isatty():
@@ -220,10 +237,11 @@ async def stream(client, kind, replay=True, duration=None, output=None):
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
-        if client.is_connected:
-            await client.stop_notify(target)
-        if output:
-            sink.close()
+        try:
+            await stop_notifications(client, notified, sys.exc_info()[1])
+        finally:
+            if output:
+                sink.close()
 
 
 def _scanner_kwargs(scanner_cls):

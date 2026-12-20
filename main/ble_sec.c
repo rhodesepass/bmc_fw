@@ -295,17 +295,19 @@ static size_t json_escape(const char *src, char *out, size_t cap)
     return used;
 }
 
-static void nvs_save_alias(const char *alias)
+static bool nvs_save_alias(const char *alias)
 {
 #ifdef ESP_PLATFORM
     nvs_handle_t h;
-    if (nvs_open("ble_cfg", NVS_READWRITE, &h) != ESP_OK) return;
-    if (*alias) nvs_set_str(h, "alias", alias);
-    else nvs_erase_key(h, "alias");
-    nvs_commit(h);
+    if (nvs_open("ble_cfg", NVS_READWRITE, &h) != ESP_OK) return false;
+    esp_err_t err = *alias ? nvs_set_str(h, "alias", alias) : nvs_erase_key(h, "alias");
+    if (!*alias && err == ESP_ERR_NVS_NOT_FOUND) err = ESP_OK;
+    if (err == ESP_OK) err = nvs_commit(h);
     nvs_close(h);
+    return err == ESP_OK;
 #else
     snprintf(mock_nvs_alias, sizeof(mock_nvs_alias), "%s", alias);
+    return true;
 #endif
 }
 
@@ -355,35 +357,34 @@ static void nvs_load_all(void)
 #endif
 }
 
-static void nvs_save_bond_slot(unsigned slot)
+/* Publish a new or removed slot only after the persistence boundary.
+ * LRU-only updates can stay dirty and retry during the next flush. */
+static bool nvs_save_bond_slot(unsigned slot, const ble_bond_record_t *record)
 {
-    if (slot >= BLE_SEC_MAX_BONDS) return;
+    if (slot >= BLE_SEC_MAX_BONDS) return false;
 #ifdef ESP_PLATFORM
     nvs_handle_t h;
-    if (nvs_open("ble_bonds", NVS_READWRITE, &h) != ESP_OK) return;
+    if (nvs_open("ble_bonds", NVS_READWRITE, &h) != ESP_OK) return false;
     char key[4];
     snprintf(key, sizeof(key), "b%u", slot);
-    if (bonds[slot].valid) {
-        if (nvs_set_blob(h, key, &bonds[slot].rec, sizeof(ble_bond_record_t)) == ESP_OK) {
-            nvs_commit(h);
-            bonds[slot].nvs_lru_gen = bonds[slot].rec.lru_gen;
-        }
-    } else {
-        nvs_erase_key(h, key);
-        nvs_commit(h);
-        bonds[slot].nvs_lru_gen = 0;
-    }
+    esp_err_t err = record ? nvs_set_blob(h, key, record, sizeof(*record)) : nvs_erase_key(h, key);
+    if (!record && err == ESP_ERR_NVS_NOT_FOUND) err = ESP_OK;
+    if (err == ESP_OK) err = nvs_commit(h);
     nvs_close(h);
+    if (err != ESP_OK) return false;
 #else
-    mock_nvs_bond_present[slot] = bonds[slot].valid;
-    if (bonds[slot].valid) {
-        mock_nvs_bonds[slot] = bonds[slot].rec;
-        bonds[slot].nvs_lru_gen = bonds[slot].rec.lru_gen;
-    } else {
-        memset(&mock_nvs_bonds[slot], 0, sizeof(mock_nvs_bonds[slot]));
-        bonds[slot].nvs_lru_gen = 0;
-    }
+    mock_nvs_bond_present[slot] = record != NULL;
+    if (record) mock_nvs_bonds[slot] = *record;
+    else ble_zeroize(&mock_nvs_bonds[slot], sizeof(mock_nvs_bonds[slot]));
 #endif
+    if (record) {
+        bonds[slot].rec = *record;
+        bonds[slot].valid = true;
+        bonds[slot].nvs_lru_gen = record->lru_gen;
+    } else {
+        ble_zeroize(&bonds[slot], sizeof(bonds[slot]));
+    }
+    return true;
 }
 
 static void reset_handshake_locked(void)
@@ -503,7 +504,7 @@ static size_t finalize_pair_locked(uint8_t *out, size_t out_cap)
     int slot = select_bond_slot_locked(hs_prev_bond_id);
     ble_bond_record_t rec = {0};
     rec.ver = 1;
-    rec.lru_gen = ++global_lru_gen;
+    rec.lru_gen = global_lru_gen + 1;
     rec.created_s = current_unix_s();
     memcpy(rec.bond_id, bond_id, 8);
     memcpy(rec.ltk, hs_cand_ltk, 32);
@@ -512,9 +513,15 @@ static size_t finalize_pair_locked(uint8_t *out, size_t out_cap)
     rec.name_len = (uint8_t)nlen;
     memcpy(rec.client_name, trunc, nlen);
 
-    bonds[slot].valid = true;
-    bonds[slot].rec = rec;
-    nvs_save_bond_slot((unsigned)slot);
+    bool saved = nvs_save_bond_slot((unsigned)slot, &rec);
+    ble_zeroize(&rec, sizeof(rec));
+    if (!saved) {
+        last_paired_valid = false;
+        if (hs_mode != BLE_PAIR_MODE_RESCUE) close_pair_window_locked();
+        reset_handshake_locked();
+        return set_auth_error_locked(BLE_AUTH_ERR_AUTH_FAILED, out, out_cap);
+    }
+    ++global_lru_gen;
 
     /* Compute tag_s = HMAC-SHA256(k_conf, "PAIR-S2C" || bond_id || N_C || N_S)[0..15] */
     uint8_t msg[8 + 8 + 16 + 16];
@@ -921,7 +928,7 @@ size_t ble_sec_auth_write(uint32_t conn_id, uint64_t now_ms, const uint8_t *in, 
         resume_blocked_until = 0;
         bonds[slot].rec.lru_gen = ++global_lru_gen;
         if (bonds[slot].rec.lru_gen - bonds[slot].nvs_lru_gen >= LRU_FLUSH_DELTA)
-            nvs_save_bond_slot((unsigned)slot);
+            (void)nvs_save_bond_slot((unsigned)slot, &bonds[slot].rec);
         reset_handshake_locked();
         uint8_t ok_pkt[2] = {BLE_AUTH_OP_AUTH_OK, 0x00};
         out_len = set_auth_reply_locked(ok_pkt, sizeof(ok_pkt), reply, reply_cap);
@@ -1198,7 +1205,7 @@ void ble_sec_flush_nvs(void)
     lock_sec();
     for (unsigned i = 0; i < BLE_SEC_MAX_BONDS; ++i) {
         if (bonds[i].valid && bonds[i].rec.lru_gen != bonds[i].nvs_lru_gen)
-            nvs_save_bond_slot(i);
+            (void)nvs_save_bond_slot(i, &bonds[i].rec);
     }
     unlock_sec();
 }
@@ -1277,6 +1284,11 @@ int ble_sec_command(bool from_ble, uint32_t active_conn_id, uint64_t now_ms,
         if (accept) {
             finalize_pair_locked(NULL, 0);
             auth_notify_pending = cur_conn_id != 0;
+            if (!last_paired_valid) {
+                snprintf(response, capacity, "bond not saved");
+                rc = -1;
+                goto done;
+            }
             snprintf(response, capacity, "{\"state\":\"paired\"}");
         } else {
             note_pair_failure_locked();
@@ -1310,15 +1322,22 @@ int ble_sec_command(bool from_ble, uint32_t active_conn_id, uint64_t now_ms,
     } else if (!strncmp(cmd, "ble-unpair ", 11)) {
         const char *arg = cmd + 11;
         if (!strcmp(arg, "all")) {
+            unsigned remaining = 0;
             for (unsigned i = 0; i < BLE_SEC_MAX_BONDS; ++i) {
-                if (bonds[i].valid) {
-                    bonds[i].valid = false;
-                    ble_zeroize(&bonds[i].rec, sizeof(bonds[i].rec));
-                    nvs_save_bond_slot(i);
+                if (!bonds[i].valid) continue;
+                if (!nvs_save_bond_slot(i, NULL)) {
+                    ++remaining;
+                    continue;
                 }
+                if (cur_authenticated && cur_bond_slot == (int)i && disconnect_after)
+                    *disconnect_after = true;
             }
-            if (cur_authenticated && disconnect_after) *disconnect_after = true;
-            snprintf(response, capacity, "{\"unpaired\":\"all\"}");
+            if (remaining) {
+                snprintf(response, capacity, "{\"remaining\":%u}", remaining);
+                rc = -1;
+            } else {
+                snprintf(response, capacity, "{\"unpaired\":\"all\"}");
+            }
         } else {
             uint8_t target[8];
             if (!parse_hex_8(arg, target)) {
@@ -1332,9 +1351,11 @@ int ble_sec_command(bool from_ble, uint32_t active_conn_id, uint64_t now_ms,
                 rc = -1;
                 goto done;
             }
-            bonds[slot].valid = false;
-            ble_zeroize(&bonds[slot].rec, sizeof(bonds[slot].rec));
-            nvs_save_bond_slot((unsigned)slot);
+            if (!nvs_save_bond_slot((unsigned)slot, NULL)) {
+                snprintf(response, capacity, "bond not removed");
+                rc = -1;
+                goto done;
+            }
             if (cur_authenticated && cur_bond_slot == slot && disconnect_after)
                 *disconnect_after = true;
             snprintf(response, capacity, "{\"unpaired\":\"%s\"}", arg);
@@ -1354,9 +1375,14 @@ int ble_sec_command(bool from_ble, uint32_t active_conn_id, uint64_t now_ms,
             rc = -1;
             goto done;
         }
-        memcpy(dev_alias, val, len);
-        dev_alias[len] = 0;
-        nvs_save_alias(dev_alias);
+        char alias[sizeof(dev_alias)] = {0};
+        memcpy(alias, val, len);
+        if (!nvs_save_alias(alias)) {
+            snprintf(response, capacity, "name not saved");
+            rc = -1;
+            goto done;
+        }
+        memcpy(dev_alias, alias, sizeof(dev_alias));
         adv_dirty = true;
         char esc_name[BLE_SEC_ALIAS_MAX * 2 + 1];
         json_escape(dev_alias, esc_name, sizeof(esc_name));

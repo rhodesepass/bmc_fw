@@ -107,12 +107,14 @@ static size_t fake_stream_rx_len;
 static unsigned fake_stream_polls, fake_stream_ack_after;
 static uint32_t fake_stream_ack_val;
 static uint8_t leased_storage[BMC_FILES_HEADROOM + BMC_FILES_SIZE + BMC_FILES_TAILROOM];
-void bmc_files_cancel(void) {}
+static uint32_t cancelled_link;
+void bmc_files_cancel_link(uint32_t link) { assert(link); cancelled_link = link; }
 bool app_ota_pending(void) { return false; }
-void bmc_files_set_stream_session(uint32_t session) { fake_stream_session = session; }
+bool bmc_files_set_stream_session(uint32_t session) { fake_stream_session = session; return true; }
 uint32_t bmc_files_stream_session(void) { return fake_stream_session; }
-esp_err_t bmc_files_call(const uint8_t *data, size_t length, uint8_t *reply, size_t *capacity)
+esp_err_t bmc_files_link_call(uint32_t link, const uint8_t *data, size_t length, uint8_t *reply, size_t *capacity)
 {
+    if (!bmc_link_session_valid(link)) return ESP_ERR_INVALID_STATE;
     ++files_calls;
     if (files_error || files_calls == files_fail_at) return ESP_FAIL;
     size_t copy_length = length;
@@ -125,16 +127,18 @@ esp_err_t bmc_files_call(const uint8_t *data, size_t length, uint8_t *reply, siz
     *capacity = length;
     return ESP_OK;
 }
-esp_err_t bmc_files_acquire(const uint8_t *data,size_t length,uint8_t **reply,size_t *size)
+esp_err_t bmc_files_link_acquire(uint32_t link, const uint8_t *data,size_t length,uint8_t **reply,size_t *size)
 {
+    if (!bmc_link_session_valid(link)) return ESP_ERR_INVALID_STATE;
     assert(!reply_leased);
     *reply=leased_storage+BMC_FILES_HEADROOM;*size=BMC_FILES_SIZE;
-    esp_err_t err=bmc_files_call(data,length,*reply,size);
+    esp_err_t err=bmc_files_link_call(link, data,length,*reply,size);
     if(err==ESP_OK)reply_leased=true;
     return err;
 }
-esp_err_t bmc_files_burst(const uint8_t *data, size_t length, uint8_t *reply, size_t *capacity)
+esp_err_t bmc_files_link_burst(uint32_t link, const uint8_t *data, size_t length, uint8_t *reply, size_t *capacity)
 {
+    if (!bmc_link_session_valid(link)) return ESP_ERR_INVALID_STATE;
     ++burst_calls;
     assert(length >= 32 && length <= BMC_FILES_BURST_SIZE && data != reply);
     if (stm_le32(data) == BMC_STM_MAGIC) {
@@ -187,7 +191,14 @@ esp_err_t bmc_ota_http(httpd_req_t *req, uint32_t epoch, uint8_t buffer[4096])
 }
 
 bool bmc_mainsys_enabled(void) { return power_enabled; }
-esp_err_t bmc_wifi_stop(void) { bmc_link_invalidate(); return ESP_OK; }
+static unsigned stop_calls;
+static bool fail_stop;
+esp_err_t bmc_wifi_stop(void)
+{
+    bmc_link_invalidate();
+    ++stop_calls;
+    return fail_stop ? ESP_FAIL : ESP_OK;
+}
 esp_err_t bmc_wifi_apply(esp_err_t (*apply)(void *),void *arg)
 {
     assert(!power_lock_held);
@@ -340,6 +351,16 @@ static int stall_at(size_t offset)
 static int stall_receiver(httpd_req_t *req) { return stall_at(req->offset); }
 static int stall_sender(httpd_req_t *req) { return stall_at(req->wire_len); }
 
+static unsigned trickle_calls;
+static int trickle_sender(httpd_req_t *req)
+{
+    assert(reply_leased);
+    if (!(++trickle_calls % 4)) { req->send_limit = 1; return 0; }
+    clock_ticks += pdMS_TO_TICKS(5000);
+    errno = EAGAIN;
+    return HTTPD_SOCK_ERR_TIMEOUT;
+}
+
 static void test_send_timeouts(char *auth)
 {
     static uint8_t upload[6 + 2 * FILE_HTTP_BURST_SIZE] = {2};
@@ -381,8 +402,19 @@ static void test_send_timeouts(char *auth)
     assert(api(&req) == ESP_FAIL && burst_calls == calls + 6 && clock_ticks - started == pdMS_TO_TICKS(5000));
     assert(!strcmp(file_failure.stage, "session") && req.wire_len == 32 && !memcmp(req.wire, wire, 32));
     disconnect_during_stall = false;
-    send_hook = NULL;
     ap_ready(auth);
+    uint8_t input[8 + 3 * 32] = {3, 0, 32, 0, 32, 0, 32, 0};
+    for (int i = 0; i < 3; ++i) {
+        input[8 + i * 32 + 6] = 2;
+        input[8 + i * 32 + 24] = 32;
+    }
+    send_hook = trickle_sender;
+    req = request("/v1/files/batch", auth, input, sizeof(input));
+    started = clock_ticks;
+    assert(api(&req) == ESP_FAIL && clock_ticks - started == FILE_HTTP_BATCH_TICKS);
+    assert(req.wire_len == 2 && !reply_leased && file_failure.socket_errno == ETIMEDOUT);
+    puts("intermittent 1-byte progress: 45s batch deadline released file reply");
+    send_hook = NULL;
 }
 
 static void test_recv_timeouts(char *auth)
@@ -407,6 +439,8 @@ static void test_recv_timeouts(char *auth)
     assert(!strcmp(file_failure.stage,"recv") && file_failure.code==HTTPD_SOCK_ERR_TIMEOUT &&
            file_failure.socket_errno==EAGAIN && file_failure.remaining==r.content_len-r.offset);
 
+    assert(!second_reserved && pipe_allocations == pipe_frees);
+    puts("second-window interruption: previous reply completed before freeing both buffers");
     for(size_t i=0;i<2048;++i) body[i]=(uint8_t)i;
     r=request("/v1/benchmark",auth,body,2048); r.chunk_limit=128;
     stall_index=0; stalls[0].offset=128; stalls[0].timeouts=3; stalls[1].offset=512; stalls[1].timeouts=3;
@@ -602,6 +636,13 @@ static void test_owned_hotspot(void)
     fake_ip=1;
     event(NULL,WIFI_EVENT,WIFI_EVENT_AP_START,NULL);
     assert(ready && !strcmp(ssid,"ePass-0223456789ab") && ap_key_commits==1);
+    uint32_t managed = bmc_link_managed_epoch(7);
+    assert(managed && managed == generation && !bmc_link_managed_epoch(8));
+    assert(bmc_link_ready_epoch() == managed);
+    char field[48];
+    snprintf(field, sizeof(field), "\"managed_epoch\":\"%08lx\"", (unsigned long)managed);
+    status_json(response, sizeof(response));
+    assert(strstr(response, field));
     strcpy(first_token, token);
     strcpy(first_password, ap_password);
     uint32_t epoch=generation;
@@ -609,6 +650,7 @@ static void test_owned_hotspot(void)
     display_owner = 7;
     assert(!bmc_link_move_ap_owner(6, 8, true));
     assert(bmc_link_move_ap_owner(7, 8, true));
+    assert(bmc_link_managed_epoch(8) == managed && !bmc_link_managed_epoch(7));
     assert(bmc_link_display_owner() == 8 && generation == epoch && !strcmp(token, first_token));
     display_owner = 0;
     assert(bmc_link_move_ap_owner(8, 7, false) && !bmc_link_display_owner());
@@ -624,13 +666,30 @@ static void test_owned_hotspot(void)
     bmc_link_poll_owner(8);
     assert(active && generation==epoch && !strcmp(token,first_token));
     bmc_link_poll_owner(0);
-    clock_ticks+=pdMS_TO_TICKS(20001);
+    clock_ticks += pdMS_TO_TICKS(19999);
+    unsigned before = stop_calls;
+    fail_stop = true;
     bmc_link_poll_owner(9);
-    assert(!active);
+    assert(active && stop_calls == before);
+    clock_ticks += pdMS_TO_TICKS(1);
+    bmc_link_poll_owner(9);
+    assert(!active && retry_stop && stop_calls == before + 1 && last_error == ESP_FAIL);
+    fail_stop = false;
+    bmc_link_poll_owner(9);
+    assert(stop_calls == before + 1);
+    clock_ticks += pdMS_TO_TICKS(60000);
+    bmc_link_poll_owner(9);
+    assert(!active && !retry_stop && stop_calls == before + 2);
+    clock_ticks += pdMS_TO_TICKS(60000);
+    bmc_link_poll_owner(9);
+    assert(stop_calls == before + 2);
+    puts("lost AP owner: failed driver stop retried exactly once after recovery");
     assert(bmc_link_ble_command(9,"wifi-ap-owned",response,sizeof(response))==ESP_OK);
     assert(!strcmp(first_password,ap_password) && !strcmp(ssid,"ePass-0223456789ab") &&
            strcmp(first_token,token) && ap_key_commits==1);
     assert(bmc_link_ble_command(9,"wifi-stop-owned",response,sizeof(response))==ESP_OK && !active);
+    assert(!bmc_link_managed_epoch(9) && strstr(response, "\"managed_epoch\":\"00000000\""));
+    assert(!bmc_link_ready_epoch());
     assert(bmc_link_ble_command(9,"wifi-ap-owned",response,sizeof(response))==ESP_OK);
     bmc_link_poll_owner(0);
     assert(bmc_link_command("wifi-ap",response,sizeof(response))==ESP_OK);
@@ -1019,8 +1078,16 @@ int main(int argc, char **argv)
     event(NULL,IP_EVENT,IP_EVENT_STA_GOT_IP,&got);assert(!ready);
     got.ip_info.ip.addr=1;
     event(NULL,IP_EVENT,IP_EVENT_STA_GOT_IP,&got);assert(ready);
+    uint32_t old_epoch = generation;
+    event(NULL,IP_EVENT,IP_EVENT_STA_GOT_IP,&got);
+    assert(generation == old_epoch);
+    publish_address("192.168.1.42", false);
+    assert(cancelled_link == old_epoch && generation != old_epoch);
+    old_epoch = generation;
     wifi_event_sta_disconnected_t lost={.reason=200,.rssi=-75};
     event(NULL,WIFI_EVENT,WIFI_EVENT_STA_DISCONNECTED,&lost);assert(!ready);
+    assert(cancelled_link == old_epoch && generation != old_epoch);
+    puts("address change and disconnect cancelled the originating link");
     status_json(response,sizeof(response));
     assert(strstr(response,"\"disconnect_reason\":200") && strstr(response,"\"sta_phase\":\"online\""));
     bmc_link_invalidate();event(NULL,IP_EVENT,IP_EVENT_STA_GOT_IP,&got);assert(!ready);

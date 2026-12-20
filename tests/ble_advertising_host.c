@@ -5,6 +5,7 @@
 #include <string.h>
 
 #define ESP_OK 0
+#define ble_hs_sched_reset(reason) ((void)0)
 #define ESP_ERR_INVALID_ARG 1
 #define ESP_FAIL 2
 #define ESP_ERR_NOT_FINISHED 3
@@ -14,8 +15,9 @@
 #define BLE_GAP_ADV_ITVL_MS(ms) ((ms) * 8u / 5u)
 #define BLE_GAP_ADV_FAST_INTERVAL1_MIN BLE_GAP_ADV_ITVL_MS(30)
 #define BLE_GAP_ADV_FAST_INTERVAL1_MAX BLE_GAP_ADV_ITVL_MS(60)
-#define portENTER_CRITICAL(p) ((void)(p))
-#define portEXIT_CRITICAL(p) ((void)(p))
+static unsigned critical_depth;
+#define portENTER_CRITICAL(p) do { (void)(p); ++critical_depth; } while (0)
+#define portEXIT_CRITICAL(p) do { (void)(p); assert(critical_depth); --critical_depth; } while (0)
 #define pdMS_TO_TICKS(ms) (ms)
 
 typedef uint32_t TickType_t;
@@ -99,8 +101,20 @@ static int ble_gap_adv_start(uint8_t type, void *peer, int duration, const struc
     advertising = true;
     return 0;
 }
-static bool ble_sec_need_fast_adv(void) { return false; }
-static bool ble_sec_take_adv_dirty(void) { return false; }
+static bool force_fast, security_dirty;
+static bool ble_sec_need_fast_adv(void)
+{
+    /* On the C3 both security queries take a potentially blocking mutex. */
+    assert(!critical_depth);
+    return force_fast;
+}
+static bool ble_sec_take_adv_dirty(void)
+{
+    assert(!critical_depth);
+    bool dirty = security_dirty;
+    security_dirty = false;
+    return dirty;
+}
 
 static uint32_t connection_serial, owner, stream;
 static uint8_t bond;
@@ -195,6 +209,19 @@ static void vTaskDelete(void *task)
     assert(task == NULL);
 }
 
+#define pdPASS 1
+#define ESP_ERR_NO_MEM 5
+static bool jobs = true;
+static unsigned stop_tasks;
+static int xTaskCreate(void (*fn)(void *), const char *name, unsigned size, void *arg,
+                       unsigned priority, void *handle)
+{
+    (void)name; (void)size; (void)priority; (void)handle;
+    ++stop_tasks;
+    fn(arg);
+    return pdPASS;
+}
+
 #include "adv_policy_under_test.h"
 
 static void poll(bool ap)
@@ -240,7 +267,7 @@ static void test_cast(void)
     control("display-hid prepare", "switch");
     assert(cast.phase == ARMED);
     disconnected();
-    assert(cast.phase == WAIT_HID && !want_slow_advertising());
+    assert(cast.phase == WAIT_HID && !want_slow_advertising(false));
     assert(start_advertising(false) && visible);
     advertising = false;
     connection = 2;
@@ -317,16 +344,18 @@ static void test_cast(void)
 
 int main(void)
 {
-    stop_task(NULL);
-    assert(stop_result == ESP_OK && stop_steps == 3);
-    stop_steps = 0;
-    controller_stop_result = ESP_ERR_INVALID_ARG;
-    stop_task(NULL);
-    assert(stop_result == ESP_ERR_INVALID_ARG && stop_steps == 3);
-    stop_steps = 0;
     host_stop_result = 1;
-    stop_task(NULL);
-    assert(stop_result == ESP_FAIL && stop_steps == 1);
+    assert(ble_debug_stop() == ESP_FAIL && stop_steps == 1 && stop_tasks == 1);
+    stop_steps = 0;
+    host_stop_result = 0;
+    controller_stop_result = ESP_ERR_INVALID_ARG;
+    assert(ble_debug_stop() == ESP_ERR_INVALID_ARG && stop_steps == 3 && stop_tasks == 2);
+    stop_steps = 2; /* Never stop the already stopped NimBLE host twice. */
+    controller_stop_result = ESP_OK;
+    assert(ble_debug_stop() == ESP_OK && stop_steps == 3 && stop_tasks == 3);
+    assert(ble_debug_stop() == ESP_OK && stop_tasks == 3);
+    stop_started = false;
+    puts("host and controller stop retries passed");
 
     for (available = 0; available <= CONFIG_BT_NIMBLE_TRANSPORT_EVT_COUNT; ++available) {
         allocated = returned = 0;
@@ -402,6 +431,18 @@ int main(void)
     poll(true);
     poll(false);
     assert(advertising && applied_adv_min == BLE_GAP_ADV_ITVL_MS(250));
+
+    force_fast = security_dirty = true;
+    mode("ble-adv-status", "mode=fast policy=manual");
+    poll(false);
+    poll(false);
+    assert(advertising && applied_adv_min == BLE_GAP_ADV_FAST_INTERVAL1_MIN);
+    force_fast = false;
+    security_dirty = true;
+    poll(false);
+    poll(false);
+    assert(advertising && applied_adv_min == BLE_GAP_ADV_ITVL_MS(250));
+    assert(!critical_depth);
 
     mode("ble-adv off", "mode=off policy=manual connected=0 advertising=1");
     fail_stop = true;

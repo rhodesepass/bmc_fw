@@ -20,7 +20,13 @@ esp_err_t bmc_link_network_command(const char *cmd, char *response, size_t capac
     return ESP_OK;
 }
 static bool boot_performance;
-esp_err_t bmc_pm_boot(bool active) { boot_performance = active; return ESP_OK; }
+static bool fail_release;
+esp_err_t bmc_pm_boot(bool active)
+{
+    if (!active && fail_release) return 77;
+    boot_performance = active;
+    return ESP_OK;
+}
 static unsigned ready_marks, awake_notes;
 void bmc_recovery_mark_app_ready(void) { ready_marks++; }
 static unsigned hardware_baud = 115200;
@@ -200,7 +206,7 @@ static void test_protocol(void)
     assert(esp_rom_crc32_le(0, (const uint8_t *)"123456789", 9) == 0xcbf43926);
     bat_gauge_snapshot_t sample = {.valid = true, .vbat_mv = 3871, .vbat_filt_mv = 3871,
         .soc_pct = 67, .power = BAT_POWER_CHARGING, .time_to_full_s = 2159, .chg = {.power_good = true}};
-    bmc_runtime_battery(&sample);
+    bmc_runtime_battery(&sample, bmc_runtime_battery_generation());
     transact(1, 0);
     assert(response[4] == lifecycle.epoch && !response[5] && response[6] == 0);
     assert(response[7] == (2 | 4 | 16) && response[8] == 3871 && response[9] == 67);
@@ -208,13 +214,13 @@ static void test_protocol(void)
     assert(!strcmp((char *)&response[16], "runtime-host-v1"));
     assert(response[10] == (uint32_t)(fake_us / 1000000));
     sample.vbat_mv = 17;
-    bmc_runtime_battery(&sample);
+    bmc_runtime_battery(&sample, bmc_runtime_battery_generation());
     transact(1, 0);
     assert(!(response[7] & 2) && !response[8] && !response[9]);
     assert(response[12] == 0);
     assert(response[7] & 16);
     sample.vbat_mv = 3871;
-    bmc_runtime_battery(&sample);
+    bmc_runtime_battery(&sample, bmc_runtime_battery_generation());
     transact(3, lifecycle.epoch);
     assert(response[5] == 2 && !cuts && !lifecycle.shutdown_at);
     transact(2, lifecycle.epoch - 1);
@@ -241,6 +247,14 @@ static void test_protocol(void)
     advance(6001);
     transact(1, 0);
     assert(!(response[7] & 2) && !response[8] && !response[9]);
+    unsigned marks = ready_marks;
+    fail_release = true;
+    transact(2, lifecycle.epoch);
+    assert(response[5] == 2 && !lifecycle.armed && boot_performance && ready_marks == marks);
+    fail_release = false;
+    transact(2, lifecycle.epoch);
+    assert(!response[5] && lifecycle.armed && !boot_performance && ready_marks == marks + 1);
+    puts("READY rejected on PM failure, retry committed");
 }
 
 static void test_load_and_runtime(void)
@@ -270,17 +284,30 @@ static void test_load_and_runtime(void)
     bmc_files_set_stream_session(0);
     bat_gauge_snapshot_t sample = {.valid = true, .vbat_mv = 3656, .vbat_filt_mv = 3656,
         .soc_pct = 60, .estimated_ma = 340, .time_to_empty_s = 9586};
-    bmc_runtime_battery(&sample);
+    bmc_runtime_battery(&sample, bmc_runtime_battery_generation());
     transact(1, 256);
     assert(response[14] == 9587 && response[12] == 0);
     char status[492];
     bmc_runtime_status(status, sizeof(status));
     assert(strstr(status, "bat_tte_s=9586 bat_est_ma=340"));
-    advance(6000);
+    assert(response[15] == 5980);
+    advance(5959);
     transact(1, 256);
-    assert(!response[14]);
+    assert(response[14] == 9587 && response[15] == 1);
+    transact(1, 256);
+    assert(!response[14] && !response[15]);
+    uint32_t old = bmc_runtime_battery_generation();
+    bmc_runtime_battery(&sample, old);
+    bmc_runtime_reset();
+    bmc_runtime_battery(&sample, old); /* sample started before reset */
+    transact(1, 0);
+    assert(!(response[7] & 2) && !response[14] && !response[15]);
+    bmc_runtime_battery(&sample, bmc_runtime_battery_generation());
+    transact(1, 256);
+    assert(response[14] == 9587 && response[15] == 5980);
+    puts("battery TTL, reset and stale publisher rejected");
     sample.chg.power_good = true;
-    bmc_runtime_battery(&sample);
+    bmc_runtime_battery(&sample, bmc_runtime_battery_generation());
     transact(1, 256);
     assert(!response[14]);
 }
@@ -909,12 +936,12 @@ static void test_battery_status(void)
     assert(strstr(status, "bat_valid=0 bat_mv=0 bat_filt_mv=0 bat_soc=0 bat_age_ms=-1"));
     bat_gauge_snapshot_t sample = {.valid = true, .vbat_mv = 3871, .vbat_filt_mv = 3860, .soc_pct = 67};
     fake_us = 0;
-    bmc_runtime_battery(&sample);
+    bmc_runtime_battery(&sample, bmc_runtime_battery_generation());
     bmc_runtime_status(status, sizeof(status));
     assert(strstr(status, "bat_valid=1 bat_mv=3871 bat_filt_mv=3860 bat_soc=67 bat_age_ms=0"));
     assert(strstr(status, "bat_ttf_s=-1"));
     sample.power = BAT_POWER_FULL;
-    bmc_runtime_battery(&sample);
+    bmc_runtime_battery(&sample, bmc_runtime_battery_generation());
     bmc_runtime_status(status, sizeof(status));
     assert(strstr(status, "bat_ttf_s=0"));
     fake_us = 5999999;
@@ -930,7 +957,7 @@ static void test_battery_status(void)
         if (invalid == 1) bad.vbat_mv = 17;
         if (invalid == 2) bad.vbat_filt_mv = 4701;
         if (invalid == 3) bad.soc_pct = 101;
-        bmc_runtime_battery(&bad);
+        bmc_runtime_battery(&bad, bmc_runtime_battery_generation());
         bmc_runtime_status(status, sizeof(status));
         assert(strstr(status, "bat_valid=0 bat_mv=0 bat_filt_mv=0 bat_soc=0"));
     }
@@ -1251,12 +1278,57 @@ static void full_file_worker(void)
     assert(completed);
 }
 
+static uint32_t wifi_generation = 1;
+uint32_t bmc_link_ready_epoch(void) { return wifi_generation; }
+bool bmc_link_session_valid(uint32_t link) { return link && link == wifi_generation; }
+
+static void test_stream_link(void)
+{
+    fresh();
+    bmc_runtime_set_control(runtime_control);
+    transact(2, lifecycle.epoch);
+    bmc_files_allow(true);
+    wifi_generation = 0;
+    send_control("stream-open 77", lifecycle.epoch);
+    assert(response[5] == 2 && !bmc_files_stream_session());
+    wifi_generation = 3;
+    send_control("stream-open 77", lifecycle.epoch);
+    assert(!response[5] && bmc_files_stream_session() == 77);
+    wifi_generation = 4;
+    assert(!bmc_files_stream_session()); /* even before the cancel reaches the file lock */
+    send_control("stream-open 78", lifecycle.epoch);
+    assert(!response[5] && bmc_files_stream_session() == 78);
+    bmc_files_cancel_link(3);
+    assert(bmc_files_stream_session() == 78);
+    bmc_files_cancel_link(4);
+    assert(!bmc_files_stream_session());
+    wifi_generation = 1;
+    bmc_runtime_set_control(NULL);
+    puts("network change retires old receiver immediately, delayed cancel preserves new stream");
+}
+
+static void cancel_wifi_file(void)
+{
+    delay_hook = NULL;
+    uint8_t data[BMC_FILES_WIRE_SIZE];
+    bmc_files_cancel_link(2);
+    assert(bmc_files_poll(data) == 8);
+    bmc_files_cancel_link(wifi_generation++);
+    assert(!bmc_files_poll(data));
+}
+
 static void test_file_channel(void)
 {
     fresh();
     bmc_runtime_set_control(runtime_control);
     transact(2, lifecycle.epoch);
     uint8_t reply[16]; size_t capacity = sizeof(reply);
+    delay_hook = cancel_wifi_file;
+    assert(bmc_files_link_call(1, (const uint8_t *)"read", 4, reply, &capacity) == ESP_ERR_INVALID_STATE);
+    assert(!busy && !pending_length && wifi_generation == 2);
+    assert(bmc_files_link_call(1, (const uint8_t *)"read", 4, reply, &capacity) == ESP_ERR_INVALID_STATE);
+    assert(!busy && !pending_length);
+    puts("stale Wi-Fi request cancelled before delivery, delayed submit rejected");
     delay_hook = file_worker;
     assert(bmc_files_call((const uint8_t *)"read", 4, reply, &capacity) == ESP_OK);
     assert(capacity == 4 && !memcmp(reply, "done", 4));
@@ -1624,6 +1696,7 @@ int main(void)
     test_failed_cut();
     test_dma_and_queue();
     test_runtime_control();
+    test_stream_link();
     test_boot_uart();
     test_file_channel();
     test_burst_channel();

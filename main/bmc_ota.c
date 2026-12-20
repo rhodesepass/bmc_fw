@@ -244,8 +244,20 @@ static esp_err_t info(httpd_req_t *req)
     json_string(boot_name, boot ? boot->label : "", 17);
     json_string(version, app->version, sizeof(app->version));
     json_string(project, app->project_name, sizeof(app->project_name));
-    snprintf(json, sizeof(json), "{\"running_partition\":\"%s\",\"boot_partition\":\"%s\",\"version\":\"%s\",\"project\":\"%s\",\"staged\":%s,\"committed\":%s}",
-             running_name, boot_name, version, project, bmc_ota_staged() ? "true" : "false", bmc_ota_committed() ? "true" : "false");
+    bool staged = false, committed = false, reboot_pending = false;
+    if (ota_lock) {
+        xSemaphoreTake(ota_lock, portMAX_DELAY);
+        staged = stage.staged;
+        committed = stage.committed;
+        portENTER_CRITICAL(&restart_lock);
+        reboot_pending = restart_at != 0;
+        portEXIT_CRITICAL(&restart_lock);
+        xSemaphoreGive(ota_lock);
+    }
+    snprintf(json, sizeof(json), "{\"running_partition\":\"%s\",\"boot_partition\":\"%s\","
+             "\"version\":\"%s\",\"project\":\"%s\",\"staged\":%s,\"committed\":%s,\"reboot_pending\":%s}",
+             running_name, boot_name, version, project, staged ? "true" : "false",
+             committed ? "true" : "false", reboot_pending ? "true" : "false");
     return reply(req, "200 OK", json);
 }
 

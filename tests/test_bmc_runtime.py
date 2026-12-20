@@ -10,7 +10,10 @@ TESTS = Path(__file__).resolve().parent
 @unittest.skipUnless(shutil.which("cc"), "host C compiler unavailable")
 class RuntimeHostTests(unittest.TestCase):
     def test_file_bench_against_linux_file_service(self):
-        service = TESTS.parents[1] / "buildroot-next/board/rhodesisland/epass-next/src"
+        workspace = TESTS.parents[1]
+        if workspace.name == "packages":
+            workspace = workspace.parent
+        service = workspace / "buildroot-next/board/rhodesisland/epass-next/src"
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "freertos").mkdir()

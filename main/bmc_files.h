@@ -32,7 +32,7 @@ enum {
 esp_err_t bmc_files_init(void);
 void bmc_files_epoch(uint32_t epoch);
 void bmc_files_allow(bool allowed);
-void bmc_files_set_stream_session(uint32_t session);
+bool bmc_files_set_stream_session(uint32_t session);
 uint32_t bmc_files_stream_session(void);
 bool bmc_files_activity(bool *streaming);
 bool bmc_files_spi_done(const uint8_t *data, size_t bits, const uint8_t **next);
@@ -47,3 +47,8 @@ void bmc_files_release(void);
 size_t bmc_files_poll(uint8_t *data);
 bool bmc_files_reply(const uint8_t *data, size_t length);
 void bmc_files_cancel(void);
+/* Zero denotes local/BLE traffic. Wi-Fi requests carry a nonzero session. */
+void bmc_files_cancel_link(uint32_t link);
+esp_err_t bmc_files_link_call(uint32_t link, const uint8_t *data, size_t length, uint8_t *reply, size_t *capacity);
+esp_err_t bmc_files_link_burst(uint32_t link, const uint8_t *request, size_t length, uint8_t *reply, size_t *capacity);
+esp_err_t bmc_files_link_acquire(uint32_t link, const uint8_t *data, size_t length, uint8_t **reply, size_t *size);

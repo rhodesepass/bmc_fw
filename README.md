@@ -4,6 +4,10 @@
 目录操作和文件信息查询。构建、命令行用法、协议及验证范围见
 [wifi-files.md](docs/wifi-files.md)。
 
+`file-bench-status` 中的 `cleanup_unknown=1` 表示未收到有效的独占创建回执。
+此时 `cleanup_error` 非零，样本可能仍在。请在再次启动测试前记录 `path`，
+核实文件归属后再清理。已确认独占创建的样本在测试结束或取消时仍会自动清理。
+
 APP→BMC 控制扩展：运行期 SPI op 4 接收最多 200 字节的控制命令，并在
 回复偏移 96 返回对应命令的文本状态。
 op 5 用于正常 Linux 重启期间请求 FEL。控制请求都校验 boot epoch、CRC、
@@ -206,7 +210,7 @@ Linux 可用 `epnbmc control 'bootinfo-set model=ArkEPassNext R0.6'` 修改该�
 
 Buildroot 先构建内置的 `uopbridge` 包，再将
 `images/uopbridge/d1s-recovery-spl.bin` 交给 BMC 嵌入。单独运行 `idf.py build` 时，
-默认从 `../uopbridge` 构建同一份源码。也可用
+默认读取 `../../buildroot-next/output/images/uopbridge/d1s-recovery-spl.bin`。若未生成则尝试从 `../uopbridge` 构建。也可用
 `-D EPASS_UOPBRIDGE_IMAGE=<文件>` 指定生成好的镜像，或用
 `-D EPASS_UOPBRIDGE_SOURCE=<目录>` 和 `-D EPASS_D1S_CROSS_COMPILE=<前缀>` 指定源码和工具链。
 
@@ -229,7 +233,7 @@ R0.4 调试构建使用 `idf.py -B build-n0.4 build`，避免与旧构建产物�
 启用 ESP-IDF 6.0.2 环境，使用仓库内完整 `sdkconfig` 直接构建：
 
 ```sh
-make -C ../buildroot-next srgnboot
+make -C ../../buildroot-next -j"$(nproc)" srgnboot uopbridge ch32-touch-firmware
 idf.py build
 uv sync --project tools
 uv run --project tools python tools/bmc_ble.py scan
@@ -240,7 +244,10 @@ uv run --project tools python tools/bmc_ota.py --address <BLE地址> bmc build/e
 `web/index.html` 是离线控制台，`web/ota.html` 是升级页面，使用方法见
 [网页说明](web/README.md)。初次安装通过 USB 写入 ESP 应用和启动布局。
 应用内嵌 srgnboot 和齿轮救援首级，随 ESP 应用的 A/B 槽一起切换。独立
-构建可用 `-DEPASS_SRGNBOOT_IMAGE=/path/to/srgnboot.bin` 指定正常首级。
+构建默认读取 `../../buildroot-next/output/images/srgnboot.bin`，可用
+`-DEPASS_SRGNBOOT_IMAGE=/path/to/srgnboot.bin` 指定正常首级。同目录还须提供
+`ch32-touch.bin`。替换普通首级后增量构建会重新计算 BootInfo 版本摘要。
+显式指定的救援镜像优先于源码，显式指定的源码优先于默认预构建镜像。
 
 ### 可替换的启动 Logo
 

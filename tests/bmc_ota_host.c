@@ -69,7 +69,15 @@ int main(void)
     assert(bmc_ota_commit() == ESP_OK && set_boot_calls == 1);
     assert(bmc_ota_committed() && boot_slot==&slots[1] && !restart_at);
     assert(bmc_ota_stage_abort() == ESP_ERR_INVALID_STATE);
+    int original_method = request.method;
+    request.method = HTTP_GET;
+    assert(bmc_ota_http(&request,42,scratch)==ESP_OK);
+    assert(strstr(request.response, "\"committed\":true,\"reboot_pending\":false"));
     assert(bmc_ota_reboot() == ESP_OK);
+    assert(bmc_ota_http(&request,42,scratch)==ESP_OK);
+    assert(strstr(request.response, "\"committed\":true,\"reboot_pending\":true"));
+    request.method = original_method;
+    puts("GET distinguishes commit and scheduled restart");
     now=restart_at-1; bmc_ota_poll(); assert(!restart_calls);
     now++; bmc_ota_poll(); assert(restart_calls==1);
     assert(bmc_ota_http(&request,42,scratch)==ESP_OK);

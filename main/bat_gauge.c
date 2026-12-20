@@ -315,7 +315,7 @@ esp_err_t bat_gauge_update(bat_gauge_snapshot_t *out, int backlight_pwm, unsigne
         discharge.step = 0;
         if (adc_err == ESP_OK) reset_estimate();
         *out = snap;
-        return adc_err;
+        return adc_err == ESP_OK ? ESP_ERR_INVALID_RESPONSE : adc_err;
     }
 
     if (bq_err == ESP_OK) {

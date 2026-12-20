@@ -22,7 +22,7 @@ class HistoryTests(unittest.TestCase):
             subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=undefined",
                             "-I", str(root), "-I", str(tests.parent / "main"),
                             str(tests / "bmc_history_host.c"), "-o", str(binary)], check=True)
-            for case in ("burst", "retry", "small_mtu", "replay", "stalled", "budget", "coalesce", "grow", "memory", "pressure"):
+            for case in ("burst", "retry", "small_mtu", "replay", "stalled", "budget", "coalesce", "grow", "memory", "pressure", "shrink-replay"):
                 with self.subTest(case=case):
                     subprocess.run([str(binary), case], check=True)
 

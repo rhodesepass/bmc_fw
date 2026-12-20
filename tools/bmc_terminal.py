@@ -10,7 +10,7 @@ import sys
 import termios
 import tty
 
-from bmc_ble import UART_TX, LOG, command, write_uart
+from bmc_ble import UART_TX, LOG, command, stop_notifications, write_uart
 
 HELP = "Ctrl-] 然后按 q 退出、? 帮助、s 状态、r 复位 APP、b 正常启动、f 进入 FEL、h 保持 APP 复位、l 切换 BMC 日志；连续 Ctrl-] 发送原字符。Ctrl-C/Ctrl-D 发送给 APP。"
 KEYS = {ord("s"): "status", ord("r"): "reset", ord("b"): "boot", ord("f"): "fel", ord("h"): "hold"}
@@ -110,6 +110,8 @@ async def terminal(client, args, *, stdin=None, stdout=None, stderr=None):
             nonlocal show_bmc
             while True:
                 kind, value = await queue.get()
+                if kind == "input_error":
+                    raise value
                 if kind == "uart":
                     await write_uart(client, value)
                 elif kind == "command":
@@ -129,7 +131,12 @@ async def terminal(client, args, *, stdin=None, stdout=None, stderr=None):
 
         async def file_input():
             while not stop.is_set():
-                data = os.read(fd, 244)
+                try:
+                    data = os.read(fd, 244)
+                except OSError as error:
+                    # Preserve the ordering of bytes already accepted for transmission.
+                    await queue.put(("input_error", error))
+                    return
                 await queue.put(("uart", data) if data else ("eof", None))
                 if not data:
                     return
@@ -163,6 +170,4 @@ async def terminal(client, args, *, stdin=None, stdout=None, stderr=None):
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
-            for uuid in notified:
-                if client.is_connected:
-                    await client.stop_notify(uuid)
+            await stop_notifications(client, notified, sys.exc_info()[1])

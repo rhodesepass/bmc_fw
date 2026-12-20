@@ -48,6 +48,7 @@ static portMUX_TYPE battery_lock = portMUX_INITIALIZER_UNLOCKED;
 static bat_gauge_snapshot_t battery;
 static int64_t battery_at;
 static bool battery_sampled;
+static uint32_t battery_generation;
 static int backlight_pwm;
 static uint64_t backlight_until_ms;
 static bool key_raw, key_stable;
@@ -119,12 +120,22 @@ void bmc_runtime_set_control(bmc_runtime_control_fn handler)
     control_handler = handler;
 }
 
-void bmc_runtime_battery(const bat_gauge_snapshot_t *snapshot)
+uint32_t bmc_runtime_battery_generation(void)
 {
     portENTER_CRITICAL(&battery_lock);
-    battery = *snapshot;
-    battery_at = esp_timer_get_time();
-    battery_sampled = true;
+    uint32_t current = battery_generation;
+    portEXIT_CRITICAL(&battery_lock);
+    return current;
+}
+
+void bmc_runtime_battery(const bat_gauge_snapshot_t *snapshot, uint32_t generation)
+{
+    portENTER_CRITICAL(&battery_lock);
+    if (generation == battery_generation) {
+        battery = *snapshot;
+        battery_at = esp_timer_get_time();
+        battery_sampled = true;
+    }
     portEXIT_CRITICAL(&battery_lock);
 }
 
@@ -212,6 +223,8 @@ void bmc_runtime_reset(void)
     bmc_pm_boot(true);
     portENTER_CRITICAL(&battery_lock);
     backlight_until_ms = 0;
+    battery_sampled = false;
+    ++battery_generation;
     portEXIT_CRITICAL(&battery_lock);
     if (!incoming) return;
     uint32_t epoch = esp_random();
@@ -320,11 +333,13 @@ static void receive(uint64_t now)
         /* A BootROM IRQ invalidates the epoch before poll can reset it.
          * Commit READY and its RTC/PM effects together or reject it as stale. */
         portENTER_CRITICAL(&wire_lock);
-        result = boot_seen ? 1 : bmc_lifecycle_request(&lifecycle, op, request[4], now);
+        struct bmc_lifecycle next = lifecycle;
+        result = boot_seen ? 1 : bmc_lifecycle_request(&next, op, request[4], now);
+        if (!result && bmc_pm_boot(false) != ESP_OK) result = 2;
         if (!result) {
+            lifecycle = next;
             charge_deadline_ms = 0;
             bmc_recovery_mark_app_ready();
-            bmc_pm_boot(false);
         }
         portEXIT_CRITICAL(&wire_lock);
         if (!result) {
@@ -431,8 +446,9 @@ static void receive(uint64_t now)
                 result = 2;
             } else if (!command[12] || *end || !s || s > UINT32_MAX) {
                 result = 3;
+            } else if (!bmc_files_set_stream_session((uint32_t)s)) {
+                result = 2;
             } else {
-                bmc_files_set_stream_session((uint32_t)s);
                 snprintf(control_reply, CONTROL_REPLY_SIZE, "{\"stream\":\"open\",\"session\":%lu}", s);
                 result = 0;
             }
@@ -486,6 +502,8 @@ static void receive(uint64_t now)
     reply[12] = (uint32_t)(battery_ttf(&snapshot, valid) + 1);
     reply[13] = bmc_pass_unread_count();
     reply[14] = (uint32_t)(battery_tte(&snapshot, valid) + 1);
+    /* Remaining freshness at reply time, in ms. Older peers send zero. */
+    reply[15] = valid ? (uint32_t)(6000 - age_ms) : 0;
     snprintf((char *)&reply[16], 32, "%.31s", esp_app_get_description()->version);
     reply[512] = esp_rom_crc32_le(0, (const uint8_t *)reply, FRAME_SIZE - 4);
     portENTER_CRITICAL(&wire_lock);

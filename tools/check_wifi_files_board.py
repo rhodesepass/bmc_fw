@@ -9,12 +9,39 @@ from pathlib import Path
 import tempfile
 import time
 import sys
+import secrets
 
 from wifi_files import Client, MKDIR, READ, REMOVE, RENAME, TRUNCATE, WRITE
 
 
-def check(client, remote, sizes):
+def require(condition, detail):
+    if not condition:
+        raise RuntimeError(detail)
+
+
+def check(client, remote, sizes, *, keep=False):
+    # Never clean a directory unless our own exclusive mkdir was acknowledged.
     client.call(MKDIR, remote)
+    paths = []
+    try:
+        return exercise(client, remote, sizes, paths)
+    finally:
+        if not keep:
+            primary = sys.exc_info()[1]
+            failures = []
+            for name in [*reversed(paths), remote]:
+                try:
+                    client.call(REMOVE, name)
+                except Exception as error:
+                    if isinstance(error, OSError) and error.errno == errno.ENOENT:
+                        continue
+                    failures.append(name)
+                    print(f'未能确认已删除 {name!r}，{error}', file=sys.stderr)
+            if failures and primary is None:
+                raise OSError(f'未完成远端清理 {failures!r}')
+
+
+def exercise(client, remote, sizes, paths):
     results = []
     with tempfile.TemporaryDirectory(prefix='epn-wifi-files-') as directory:
         local, downloaded = Path(directory) / 'source', Path(directory) / 'received'
@@ -22,39 +49,46 @@ def check(client, remote, sizes):
             data = os.urandom(size)
             local.write_bytes(data)
             target = remote + f'/中文-{size}.bin'
+            paths.append(target)
             start = time.monotonic()
-            assert client.put(local, target) == size
+            require(client.put(local, target) == size, '上传长度不匹配')
             uploaded = time.monotonic() - start
             print(f'{size} bytes upload: {size / 1024 / uploaded:.2f} KiB/s', file=sys.stderr, flush=True)
-            assert client.stat(target)['size'] == size
+            require(client.stat(target)['size'] == size, '远端文件大小不匹配')
             start = time.monotonic()
-            assert client.get(target, downloaded) == size
+            require(client.get(target, downloaded) == size, '下载长度不匹配')
             received = time.monotonic() - start
             print(f'{size} bytes download: {size / 1024 / received:.2f} KiB/s', file=sys.stderr, flush=True)
-            assert downloaded.read_bytes() == data
+            require(downloaded.read_bytes() == data, '下载内容不匹配')
             results.append(dict(path=target, bytes=size, sha256=hashlib.sha256(data).hexdigest(),
                                 upload_seconds=round(uploaded, 3), download_seconds=round(received, 3),
                                 upload_KiB_s=round(size / 1024 / uploaded, 2),
                                 download_KiB_s=round(size / 1024 / received, 2)))
-        assert set(client.list(remote)) == {f'中文-{size}.bin' for size in sizes}
+        require(set(client.list(remote)) == {f'中文-{size}.bin' for size in sizes}, '目录列表不匹配')
         target = remote + '/offset.bin'
+        paths.append(target)
         client.call(WRITE, target, offset=19, count=7, data=b'\0\xffhello')
         data, offset, count = client.call(READ, target, count=100)
-        assert (data, offset, count) == (b'\0' * 19 + b'\0\xffhello', 26, 26)
+        require((data, offset, count) == (b'\0' * 19 + b'\0\xffhello', 26, 26), '偏移读写不匹配')
         client.call(TRUNCATE, target, 3)
-        assert client.stat(target)['size'] == 3
+        require(client.stat(target)['size'] == 3, '截断长度不匹配')
         renamed = os.fsencode(remote + '/renamed.bin')
+        paths.append(os.fsdecode(renamed))
         client.call(RENAME, target, count=len(renamed), data=renamed)
         client.call(REMOVE, os.fsdecode(renamed))
+        paths.pop()
+        paths.pop()
         try:
             client.stat(target)
         except OSError as error:
-            assert error.errno == errno.ENOENT
+            require(error.errno == errno.ENOENT, '缺失文件错误码不匹配')
         else:
-            raise AssertionError('缺失文件没有返回 ENOENT')
+            raise RuntimeError('缺失文件没有返回 ENOENT')
         nested = remote + '/empty-directory'
+        paths.append(nested)
         client.call(MKDIR, nested)
         client.call(REMOVE, nested)
+        paths.pop()
     return results
 
 
@@ -62,7 +96,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--url', required=True)
     parser.add_argument('--token', default=os.environ.get('EPASS_WIFI_TOKEN'))
-    parser.add_argument('--remote', default='/tmp/wifi-files-' + str(int(time.time())))
+    parser.add_argument('--remote', default='/tmp/wifi-files-' + secrets.token_hex(8))
     parser.add_argument('--keep', action='store_true', help='保留样本，便于 USB 独立校验')
     parser.add_argument('--sizes', nargs='+', type=int, default=[0, 17, 65537])
     parser.add_argument('--direct', type=int, default=0, metavar='N',
@@ -83,11 +117,7 @@ def main():
             client.benchmark(data)
             rates.append(round(len(data) * 8e-6 / (time.monotonic() - start), 3))
             print(f'C3 直收 {rates[-1]} Mbit/s', file=sys.stderr, flush=True)
-        results = check(client, args.remote, args.sizes)
-        if not args.keep:
-            for item in results:
-                client.call(REMOVE, item['path'])
-            client.call(REMOVE, args.remote)
+        results = check(client, args.remote, args.sizes, keep=args.keep)
         print(json.dumps(dict(result='passed', remote=args.remote, samples=results,
                               direct_mbps=rates, kept=args.keep), ensure_ascii=False, indent=2), flush=True)
     finally:

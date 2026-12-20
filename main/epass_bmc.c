@@ -57,6 +57,9 @@ void app_main(void)
 #if CONFIG_BMC_BLE_DEBUG
     esp_err_t debug_err = bmc_debug_init(boot);
     ESP_ERROR_CHECK(esp_task_wdt_reset());
+    /* A timed-out NimBLE host can still own callbacks and queues. Reclaim
+     * them via the same bounded boot recovery used on wake failures. */
+    if (debug_err == ESP_ERR_TIMEOUT) esp_restart();
     if (debug_err == ESP_OK && boot == BMC_BOOT_DEFAULT) {
         vTaskDelay(pdMS_TO_TICKS(CONFIG_BMC_DEBUG_BOOT_DELAY_MS));
         ESP_ERROR_CHECK(esp_task_wdt_reset());
@@ -117,9 +120,10 @@ void app_main(void)
         }
 #endif
         bat_gauge_snapshot_t s;
+        uint32_t generation = bmc_runtime_battery_generation();
         err = bat_gauge_update(&s, bmc_runtime_backlight_pwm(), bmc_runtime_sample_load());
         if (err != ESP_OK) s = (bat_gauge_snapshot_t){0};
-        bmc_runtime_battery(&s);
+        bmc_runtime_battery(&s, generation);
         if (err == ESP_OK && s.valid) {
             int irq = gpio_get_level(BMC_PIN_CHRG_IRQ);
             ESP_LOGI(TAG,

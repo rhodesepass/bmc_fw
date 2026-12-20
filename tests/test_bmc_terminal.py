@@ -8,9 +8,10 @@ import tempfile
 import termios
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
-from bmc_ble import UART_RX, UART_TX, LOG, CONTROL, parse_args
+from bmc_ble import UART_RX, UART_TX, LOG, CONTROL, parse_args, stream
 from bmc_terminal import EscapeParser, terminal
 
 
@@ -105,6 +106,47 @@ class Tests(unittest.IsolatedAsyncioTestCase):
                     await task
                 self.assertEqual(termios.tcgetattr(slave), before)
             os.close(master)
+
+    async def test_regular_file_read_failure(self):
+        for duration in (None, .04):
+            client = Client()
+            with tempfile.TemporaryFile() as stdin:
+                read = os.read
+                chunks = iter([b"abc", OSError(5, "input failed")])
+
+                def fault(fd, size):
+                    if fd != stdin.fileno():
+                        return read(fd, size)
+                    result = next(chunks)
+                    if isinstance(result, OSError):
+                        raise result
+                    return result
+
+                with patch("bmc_terminal.os.read", fault), self.assertRaisesRegex(OSError, "input failed"):
+                    await asyncio.wait_for(terminal(client, args(duration=duration), stdin=stdin,
+                                           stdout=io.BytesIO(), stderr=io.StringIO()), .5)
+            self.assertEqual(client.writes, [(UART_RX, b"abc")])
+            self.assertFalse(client.callbacks)
+
+    async def test_stop_failure_still_unsubscribes_and_closes(self):
+        class Fault(Client):
+            async def stop_notify(self, uuid):
+                if uuid == UART_TX or len(self.callbacks) == 1:
+                    raise RuntimeError("stop failed")
+                await super().stop_notify(uuid)
+
+        client = Fault()
+        client.fail = True
+        with tempfile.TemporaryFile() as stdin:
+            stdin.write(b"x")
+            stdin.seek(0)
+            with self.assertRaisesRegex(RuntimeError, "write failed"):
+                await terminal(client, args(), stdin=stdin, stdout=io.BytesIO(), stderr=io.StringIO())
+        self.assertEqual(set(client.callbacks), {UART_TX})
+        output = io.BytesIO()
+        with patch("bmc_ble.open", return_value=output), self.assertRaisesRegex(RuntimeError, "stop failed"):
+            await stream(Fault(), "log", replay=False, duration=.001, output="test")
+        self.assertTrue(output.closed)
 
     async def test_non_tty_binary_no_escapes(self):
         client = Client()

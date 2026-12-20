@@ -21,7 +21,7 @@ static RTC_NOINIT_ATTR struct {
     uint32_t inverse;
     int offset;
 } retained_clock;
-static bool automatic;
+static bool automatic, automatic_saved;
 
 void bmc_time_init(void)
 {
@@ -31,25 +31,29 @@ void bmc_time_init(void)
         memset(&retained_clock, 0, sizeof(retained_clock));
 
     automatic = true;
+    automatic_saved = false;
     nvs_handle_t nvs;
     if (nvs_open("bmc_time", NVS_READONLY, &nvs) == ESP_OK) {
         uint8_t value;
-        if (nvs_get_u8(nvs, "automatic", &value) == ESP_OK)
+        if (nvs_get_u8(nvs, "automatic", &value) == ESP_OK && value <= 1) {
             automatic = value == 1;
+            automatic_saved = true;
+        }
         nvs_close(nvs);
     }
 }
 
 static esp_err_t set_automatic(bool enabled)
 {
-    if (automatic == enabled) return ESP_OK;
+    if (automatic_saved && automatic == enabled) return ESP_OK;
     nvs_handle_t nvs;
     esp_err_t err = nvs_open("bmc_time", NVS_READWRITE, &nvs);
     if (err != ESP_OK) return err;
     err = nvs_set_u8(nvs, "automatic", enabled);
     if (err == ESP_OK) err = nvs_commit(nvs);
     nvs_close(nvs);
-    if (err == ESP_OK) automatic = enabled;
+    automatic_saved = err == ESP_OK;
+    if (automatic_saved) automatic = enabled;
     return err;
 }
 

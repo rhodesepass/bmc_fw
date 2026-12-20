@@ -80,10 +80,13 @@ static char ssid[33], ip[16], token[33], ap_password[17];
 static esp_err_t last_error;
 static uint8_t sta_disconnect_reason;
 static const char *sta_phase = "join";
-static uint32_t generation;
+static uint32_t generation = 1;
 static uint32_t ap_owner, ap_owner_epoch;
 static bool owner_missing, local_owner;
 static TickType_t owner_missing_since;
+/* Protected by commands. A failed driver stop outlives the invalidated lease. */
+static bool retry_stop;
+static TickType_t stop_attempt;
 static bmc_pairing_t pairing;
 static char pair_identity[BMC_PAIR_ID_MAX + 1];
 static bmc_link_channel_fn assets;
@@ -105,18 +108,19 @@ static uint64_t pairing_time(void)
 
 void bmc_link_invalidate(void)
 {
-    bmc_files_cancel();
     portENTER_CRITICAL(&state_lock);
+    uint32_t old = generation;
     active = ready = false;
     ap_owner = 0;
     local_owner = false;
     owner_missing = false;
-    ++generation;
+    if (!++generation) ++generation;
     pairing = (bmc_pairing_t){0};
     memset(token, 0, sizeof(token));
     memset(ap_password, 0, sizeof(ap_password));
     ip[0] = 0;
     portEXIT_CRITICAL(&state_lock);
+    bmc_files_cancel_link(old);
 }
 
 bool bmc_link_ap_active(void)
@@ -146,10 +150,12 @@ static esp_err_t connect_sta(void *arg)
 
 static void publish_address(const char *address, bool ap)
 {
+    uint32_t old = 0;
     portENTER_CRITICAL(&state_lock);
     if (active && ap_mode == ap) {
         if (ready && strcmp(ip, address)) {
-            ++generation;
+            old = generation;
+            if (!++generation) ++generation;
             pairing = (bmc_pairing_t){0};
         }
         strcpy(ip, address);
@@ -158,6 +164,7 @@ static void publish_address(const char *address, bool ap)
         last_error = ESP_OK;
     }
     portEXIT_CRITICAL(&state_lock);
+    if (old) bmc_files_cancel_link(old);
 }
 
 static void event(void *arg, esp_event_base_t base, int32_t id, void *data)
@@ -188,17 +195,20 @@ static void event(void *arg, esp_event_base_t base, int32_t id, void *data)
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
         const wifi_event_sta_disconnected_t *lost = data;
         const char *phase = NULL;
+        uint32_t old = 0;
         portENTER_CRITICAL(&state_lock);
         if (active && !ap_mode) {
             sta_disconnect_reason = lost->reason;
             phase = sta_phase;
+            old = generation;
             ready = false;
             ip[0] = 0;
             last_error = ESP_FAIL;
-            ++generation;
+            if (!++generation) ++generation;
             pairing = (bmc_pairing_t){0};
         }
         portEXIT_CRITICAL(&state_lock);
+        if (old) bmc_files_cancel_link(old);
         if (phase) ESP_LOGW("bmc_wifi", "STA disconnect: phase=%s reason=%u rssi=%d",
                             phase, (unsigned)lost->reason, (int)lost->rssi);
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
@@ -243,6 +253,14 @@ static wifi_access_t authorized(httpd_req_t *req, uint32_t *epoch)
     return access;
 }
 
+uint32_t bmc_link_ready_epoch(void)
+{
+    portENTER_CRITICAL(&state_lock);
+    uint32_t epoch = active && ready ? generation : 0;
+    portEXIT_CRITICAL(&state_lock);
+    return epoch;
+}
+
 bool bmc_link_session_valid(uint32_t epoch)
 {
     portENTER_CRITICAL(&state_lock);
@@ -265,6 +283,7 @@ static esp_err_t submit_under_power(void *opaque)
 #define FILE_HTTP_WINDOW(size) (BMC_FILES_HEADROOM + (size) + BMC_FILES_TAILROOM)
 #define FILE_HTTP_INLINE_LIST 1024u
 #define FILE_HTTP_STALL_TICKS pdMS_TO_TICKS(20000)
+#define FILE_HTTP_BATCH_TICKS pdMS_TO_TICKS(45000)
 static uint8_t *file_window;
 static size_t file_burst_size;
 static struct file_failure {
@@ -336,7 +355,8 @@ static esp_err_t file_send(httpd_req_t *req, const uint8_t *data, size_t size)
     return err;
 }
 
-static esp_err_t files_send_window(httpd_req_t *req, uint32_t epoch, uint8_t *body, size_t length,
+static esp_err_t files_send_window(httpd_req_t *req, uint32_t epoch, TickType_t batch_start,
+                                   uint8_t *body, size_t length,
                                    bool first, bool last)
 {
     char header[FILE_HTTP_HEAD];
@@ -360,6 +380,10 @@ static esp_err_t files_send_window(httpd_req_t *req, uint32_t epoch, uint8_t *bo
         size_t remaining = total - sent;
         if (!bmc_link_session_valid(epoch)) {
             file_failed("session", ESP_ERR_INVALID_STATE, 0, remaining);
+            return ESP_FAIL;
+        }
+        if (xTaskGetTickCount() - batch_start >= FILE_HTTP_BATCH_TICKS) {
+            file_failed("send", HTTPD_SOCK_ERR_TIMEOUT, ETIMEDOUT, remaining);
             return ESP_FAIL;
         }
         int n = httpd_send(req, (const char *)packet + sent, remaining);
@@ -400,6 +424,7 @@ static uint8_t *compact_read_list(uint8_t *packet, size_t capacity, const uint8_
 }
 
 struct burst_pipe {
+    uint32_t epoch;
     const uint8_t *request;
     size_t request_length;
     uint8_t *reply;
@@ -423,15 +448,15 @@ static void burst_pipe_worker(void *arg)
             vTaskDelete(NULL);
             return;
         }
-        pipe->err = bmc_files_burst(pipe->request, pipe->request_length, pipe->reply, &pipe->capacity);
+        pipe->err = bmc_files_link_burst(pipe->epoch, pipe->request, pipe->request_length, pipe->reply, &pipe->capacity);
         xSemaphoreGive(pipe->done);
     }
 }
 #endif
 
-static uint8_t *burst_pipe_open(struct burst_pipe *pipe, size_t window_size)
+static uint8_t *burst_pipe_open(struct burst_pipe *pipe, uint32_t epoch, size_t window_size)
 {
-    *pipe = (struct burst_pipe){0};
+    *pipe = (struct burst_pipe){.epoch = epoch};
 #ifdef ESP_PLATFORM
     if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) < window_size + 18432u)
         return NULL;
@@ -471,7 +496,7 @@ static esp_err_t burst_pipe_wait(struct burst_pipe *pipe, size_t *length)
 #ifdef ESP_PLATFORM
     xSemaphoreTake(pipe->done, portMAX_DELAY);
 #else
-    pipe->err = bmc_files_burst(pipe->request, pipe->request_length, pipe->reply, &pipe->capacity);
+    pipe->err = bmc_files_link_burst(pipe->epoch, pipe->request, pipe->request_length, pipe->reply, &pipe->capacity);
 #endif
     pipe->active = false;
     *length = pipe->capacity;
@@ -525,6 +550,10 @@ static esp_err_t files_batch_http(httpd_req_t *req, uint32_t epoch)
     if (req->content_len < 36 || req->content_len > 16u * (file_burst_size + 2) + 2)
         return error_reply(req, "400 Bad Request", "{\"error\":\"batch_size\"}");
     uint8_t table[34], header[32], scratch[FILE_HTTP_INLINE_LIST];
+    /* A short upload can jump directly to done with the previous SPI job
+     * still writing its reply. Keep it alive until burst_pipe_close joins. */
+    uint8_t write_reply[32];
+    TickType_t batch_start = xTaskGetTickCount();
     size_t remaining = req->content_len;
     if (!receive_body(req, table, 2, &remaining, epoch, "recv")) return ESP_FAIL;
     unsigned frames = table[0] | (unsigned)table[1] << 8;
@@ -595,10 +624,9 @@ static esp_err_t files_batch_http(httpd_req_t *req, uint32_t epoch)
     bool failed = false, header_sent = false;
     if (burst && frames > 1) {
         size_t window_bytes = writing ? largest : FILE_HTTP_WINDOW(32 + max_read);
-        second_window = burst_pipe_open(&pipe, window_bytes);
+        second_window = burst_pipe_open(&pipe, epoch, window_bytes);
     }
     if (second_window && writing) {
-        uint8_t write_reply[32];
         unsigned prev_idx = 0, prev_op = 0;
         size_t prev_req_len = 0, prev_rem = 0;
         for (unsigned i = 0; i < frames; ++i) {
@@ -634,7 +662,7 @@ static esp_err_t files_batch_http(httpd_req_t *req, uint32_t epoch)
                                err, write_reply, reply_len, output, &used, &failed);
         }
         httpd_resp_set_type(req, "application/octet-stream");
-        result = files_send_window(req, epoch, output, used, true, true);
+        result = files_send_window(req, epoch, xTaskGetTickCount(), output, used, true, true);
         goto done;
     }
     if (second_window && streaming) {
@@ -655,7 +683,7 @@ static esp_err_t files_batch_http(httpd_req_t *req, uint32_t epoch)
                          i, (int)err, (unsigned)req_len, (unsigned)length);
                 file_call_failed(epoch, op, operation, err, remaining);
                 uint8_t unknown[FILE_HTTP_HEAD + 2 + 7] = {0};
-                result = files_send_window(req, epoch, unknown + FILE_HTTP_HEAD, 2, !header_sent, true);
+                result = files_send_window(req, epoch, batch_start, unknown + FILE_HTTP_HEAD, 2, !header_sent, true);
                 goto done;
             }
             bool error = view[12] || view[13] || view[14] || view[15];
@@ -677,7 +705,7 @@ static esp_err_t files_batch_http(httpd_req_t *req, uint32_t epoch)
             }
             view[-2] = length;
             view[-1] = length >> 8;
-            result = files_send_window(req, epoch, view - 2, length + 2, !header_sent,
+            result = files_send_window(req, epoch, batch_start, view - 2, length + 2, !header_sent,
                                        error || i + 1 == frames);
             if (result != ESP_OK || error) goto done;
             header_sent = true;
@@ -706,9 +734,9 @@ static esp_err_t files_batch_http(httpd_req_t *req, uint32_t epoch)
             if (valid && burst) {
                 view = file_window + BMC_FILES_HEADROOM;
                 length = 32 + max_read;
-                err = bmc_files_burst(packet, request_length, view, &length);
+                err = bmc_files_link_burst(epoch, packet, request_length, view, &length);
             } else if (valid) {
-                err = bmc_files_acquire(packet, request_length, &view, &length);
+                err = bmc_files_link_acquire(epoch, packet, request_length, &view, &length);
             }
             if (err != ESP_OK || length < 32 || length > (burst ? 32 + max_read : BMC_FILES_SIZE) ||
                 !bmc_link_session_valid(epoch)) {
@@ -717,12 +745,12 @@ static esp_err_t files_batch_http(httpd_req_t *req, uint32_t epoch)
                 file_call_failed(epoch, op, operation, err, remaining);
                 if (err == ESP_OK && !burst) bmc_files_release();
                 uint8_t unknown[FILE_HTTP_HEAD + 2 + 7] = {0};
-                result = files_send_window(req, epoch, unknown + FILE_HTTP_HEAD, 2, !header_sent, true);
+                result = files_send_window(req, epoch, batch_start, unknown + FILE_HTTP_HEAD, 2, !header_sent, true);
                 goto done;
             }
             view[-2] = length; view[-1] = length >> 8;
             bool error = view[12] || view[13] || view[14] || view[15];
-            result = files_send_window(req, epoch, view - 2, length + 2, !header_sent, error || i + 1 == frames);
+            result = files_send_window(req, epoch, batch_start, view - 2, length + 2, !header_sent, error || i + 1 == frames);
             if (!burst) bmc_files_release();
             if (result != ESP_OK || error) goto done;
             header_sent = true;
@@ -731,8 +759,8 @@ static esp_err_t files_batch_http(httpd_req_t *req, uint32_t epoch)
         size_t length = writing ? 32 : BMC_FILES_SIZE;
         esp_err_t err = ESP_FAIL;
         if (valid)
-            err = burst ? bmc_files_burst(packet, request_length, output + used + 2, &length) :
-                bmc_files_call(packet, request_length, output + used + 2, &length);
+            err = burst ? bmc_files_link_burst(epoch, packet, request_length, output + used + 2, &length) :
+                bmc_files_link_call(epoch, packet, request_length, output + used + 2, &length);
         if (err != ESP_OK || length < 32 || length > (writing ? 32 : BMC_FILES_SIZE) ||
             !bmc_link_session_valid(epoch)) {
             ESP_LOGW("bmc_files", "batch[%u] op=%u err=%d request=%u reply=%u",
@@ -749,7 +777,7 @@ static esp_err_t files_batch_http(httpd_req_t *req, uint32_t epoch)
     }
     /* Finish receiving before replying so neither direction pins lwIP buffers needed by the other. */
     httpd_resp_set_type(req, "application/octet-stream");
-    if (writing && burst) result = files_send_window(req, epoch, output, used, true, true);
+    if (writing && burst) result = files_send_window(req, epoch, xTaskGetTickCount(), output, used, true, true);
     else if (!streaming) result = file_send(req, output, used);
 done:
     burst_pipe_close(&pipe, second_window);
@@ -777,7 +805,7 @@ static esp_err_t files_http(httpd_req_t *req, uint32_t epoch)
             return error_reply(req, "401 Unauthorized", "{\"error\":\"expired\"}");
         }
         size_t length = BMC_FILES_SIZE;
-        esp_err_t err = bmc_files_call(frame, req->content_len, frame + BMC_FILES_SIZE, &length);
+        esp_err_t err = bmc_files_link_call(epoch, frame, req->content_len, frame + BMC_FILES_SIZE, &length);
         esp_err_t sent;
         if (!bmc_link_session_valid(epoch)) {
             file_failed("session", ESP_ERR_INVALID_STATE, 0, remaining);
@@ -889,6 +917,19 @@ static bool stream_sock_send(httpd_req_t *req, int fd, const uint8_t *data, size
 
 static uint32_t display_owner;
 
+static uint32_t managed_epoch_locked(void)
+{
+    return active && ready && ap_mode && ap_owner && ap_owner_epoch == generation ? generation : 0;
+}
+
+uint32_t bmc_link_managed_epoch(uint32_t owner)
+{
+    portENTER_CRITICAL(&state_lock);
+    uint32_t epoch = owner == ap_owner ? managed_epoch_locked() : 0;
+    portEXIT_CRITICAL(&state_lock);
+    return epoch;
+}
+
 bool bmc_link_move_ap_owner(uint32_t previous, uint32_t next, bool require_stream)
 {
     portENTER_CRITICAL(&state_lock);
@@ -938,7 +979,7 @@ static esp_err_t stream_http(httpd_req_t *req, uint32_t epoch, bool managed)
     size_t reply_len = sizeof(stm_reply);
     uint32_t flags = 0, ack = 0;
     stm_pack(file_window, BMC_STM_BEGIN, d1s_session, stream_id, 0);
-    if (bmc_files_burst(file_window, BMC_STM_HEADER_SIZE, stm_reply, &reply_len) != ESP_OK ||
+    if (bmc_files_link_burst(epoch, file_window, BMC_STM_HEADER_SIZE, stm_reply, &reply_len) != ESP_OK ||
         !stm_check_reply(stm_reply, reply_len, BMC_STM_BEGIN, &flags, &ack) ||
         !bmc_link_session_valid(epoch)) {
         portENTER_CRITICAL(&state_lock);
@@ -967,7 +1008,7 @@ static esp_err_t stream_http(httpd_req_t *req, uint32_t epoch, bool managed)
 
     size_t chunk_max = file_burst_size;
     struct burst_pipe pipe = {0};
-    uint8_t *second_window = burst_pipe_open(&pipe, BMC_STM_HEADER_SIZE + chunk_max);
+    uint8_t *second_window = burst_pipe_open(&pipe, epoch, BMC_STM_HEADER_SIZE + chunk_max);
     for (unsigned idx = 0;;) {
         uint8_t *slot = (second_window && (idx & 1)) ? second_window : file_window;
         bool saw_eof = false;
@@ -990,7 +1031,7 @@ static esp_err_t stream_http(httpd_req_t *req, uint32_t epoch, bool managed)
             burst_pipe_submit(&pipe, slot, BMC_STM_HEADER_SIZE + (size_t)got, stm_reply, sizeof(stm_reply));
         } else {
             reply_len = sizeof(stm_reply);
-            if (bmc_files_burst(slot, BMC_STM_HEADER_SIZE + (size_t)got, stm_reply, &reply_len) != ESP_OK ||
+            if (bmc_files_link_burst(epoch, slot, BMC_STM_HEADER_SIZE + (size_t)got, stm_reply, &reply_len) != ESP_OK ||
                 !stm_check_reply(stm_reply, reply_len, BMC_STM_DATA, &flags, &ack)) {
                 failed = true;
                 break;
@@ -1014,7 +1055,7 @@ out_end:
     if (bmc_link_session_valid(epoch) && bmc_files_stream_session() == d1s_session) {
         reply_len = sizeof(stm_reply);
         stm_pack(file_window, BMC_STM_END, d1s_session, stream_id, 0);
-        if (bmc_files_burst(file_window, BMC_STM_HEADER_SIZE, stm_reply, &reply_len) == ESP_OK &&
+        if (bmc_files_link_burst(epoch, file_window, BMC_STM_HEADER_SIZE, stm_reply, &reply_len) == ESP_OK &&
             stm_check_reply(stm_reply, reply_len, BMC_STM_END, &flags, &ack) &&
             clean_eof && !failed) {
             for (unsigned tries = 0;
@@ -1025,7 +1066,7 @@ out_end:
                 vTaskDelay(pdMS_TO_TICKS(10));
                 reply_len = sizeof(stm_reply);
                 stm_pack(file_window, BMC_STM_POLL_ACK, d1s_session, stream_id, 0);
-                if (bmc_files_burst(file_window, BMC_STM_HEADER_SIZE, stm_reply, &reply_len) != ESP_OK ||
+                if (bmc_files_link_burst(epoch, file_window, BMC_STM_HEADER_SIZE, stm_reply, &reply_len) != ESP_OK ||
                     !stm_check_reply(stm_reply, reply_len, BMC_STM_POLL_ACK, &flags, &ack))
                     break;
             }
@@ -1747,6 +1788,7 @@ static void status_json(char *response, size_t capacity)
     esp_err_t error;
     portENTER_CRITICAL(&state_lock);
     enabled = active; usable = ready; ap = ap_mode; error = last_error;
+    uint32_t managed_epoch = managed_epoch_locked();
     const char *phase = sta_phase;
     unsigned reason = sta_disconnect_reason;
     struct file_failure files = file_failure;
@@ -1763,19 +1805,19 @@ static void status_json(char *response, size_t capacity)
     if (enabled && !ap && !usable)
         snprintf(sta_diag, sizeof(sta_diag), ",\"sta_phase\":\"%s\",\"disconnect_reason\":%u", phase, reason);
     int used = snprintf(response, capacity,
-        "{\"mode\":\"%s\",\"state\":\"%s\",\"ssid\":\"%s\",\"ip\":\"%s\",\"url\":\"%s%s\",\"token\":\"%s\",\"ap_password\":\"%s\",\"error\":%d%s,\"heap_free\":%lu,\"heap_largest\":%lu,\"file_io\":[%lu,\"%s\",%d,%d,%u]}",
+        "{\"mode\":\"%s\",\"state\":\"%s\",\"ssid\":\"%s\",\"ip\":\"%s\",\"url\":\"%s%s\",\"token\":\"%s\",\"ap_password\":\"%s\",\"error\":%d,\"managed_epoch\":\"%08lx\"%s,\"heap_free\":%lu,\"heap_largest\":%lu,\"file_io\":[%lu,\"%s\",%d,%d,%u]}",
         enabled ? (ap ? "ap" : "sta") : "off", !enabled ? "off" : usable ? "ready" : error ? "error" : "connecting",
         escaped, usable ? address : "", usable ? "http://" : "", usable ? address : "",
-        usable ? secret : "", enabled && ap ? password : "", (int)error, sta_diag,
+        usable ? secret : "", enabled && ap ? password : "", (int)error, (unsigned long)managed_epoch, sta_diag,
         (unsigned long)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
         (unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
         (unsigned long)files.count, files.stage, files.code, files.socket_errno, (unsigned)files.remaining);
     if (used < 0 || (size_t)used >= capacity) {
         snprintf(response, capacity,
-            "{\"mode\":\"%s\",\"state\":\"%s\",\"ssid\":\"%s\",\"ip\":\"%s\",\"url\":\"%s%s\",\"token\":\"%s\",\"ap_password\":\"%s\",\"error\":%d}",
+            "{\"mode\":\"%s\",\"state\":\"%s\",\"ssid\":\"%s\",\"ip\":\"%s\",\"url\":\"%s%s\",\"token\":\"%s\",\"ap_password\":\"%s\",\"error\":%d,\"managed_epoch\":\"%08lx\"}",
             enabled ? (ap ? "ap" : "sta") : "off", !enabled ? "off" : usable ? "ready" : error ? "error" : "connecting",
             escaped, usable ? address : "", usable ? "http://" : "", usable ? address : "",
-            usable ? secret : "", enabled && ap ? password : "", (int)error);
+            usable ? secret : "", enabled && ap ? password : "", (int)error, (unsigned long)managed_epoch);
     }
 }
 
@@ -1783,6 +1825,13 @@ static esp_err_t stop_link(void)
 {
     bmc_link_invalidate();
     esp_err_t err = initialized ? bmc_wifi_stop() : ESP_OK;
+    retry_stop = err != ESP_OK;
+    stop_attempt = xTaskGetTickCount();
+    if (retry_stop) {
+        portENTER_CRITICAL(&state_lock);
+        last_error = err;
+        portEXIT_CRITICAL(&state_lock);
+    }
 #ifdef ESP_PLATFORM
     esp_coex_preference_set(ESP_COEX_PREFER_BALANCE);
 #endif
@@ -1804,11 +1853,12 @@ void bmc_link_poll_owner(uint32_t connected)
     uint32_t epoch = generation;
     bool expired = owner_missing && now - owner_missing_since >= pdMS_TO_TICKS(20000);
     portEXIT_CRITICAL(&state_lock);
-    if (!expired || !commands || xSemaphoreTake(commands, 0) != pdTRUE) return;
+    if (!commands || xSemaphoreTake(commands, 0) != pdTRUE) return;
+    bool retry = retry_stop && xTaskGetTickCount() - stop_attempt >= pdMS_TO_TICKS(1000);
     /* A user or a new BLE owner may have replaced the AP while this task was acquiring commands. */
     portENTER_CRITICAL(&state_lock);
-    bool stop = owner_missing && active && ap_mode && ap_owner == candidate &&
-                ap_owner_epoch == epoch && generation == epoch;
+    bool stop = (retry && !active) || (expired && owner_missing && active && ap_mode &&
+                ap_owner == candidate && ap_owner_epoch == epoch && generation == epoch);
     portEXIT_CRITICAL(&state_lock);
     if (stop) {
         esp_err_t err = stop_link();
@@ -1920,7 +1970,11 @@ esp_err_t bmc_link_ble_command(uint32_t owner, const char *cmd, char *response, 
     } else { err = ESP_ERR_INVALID_ARG; goto done; }
     if (!bmc_mainsys_enabled()) { err = ESP_ERR_INVALID_STATE; goto done; }
     err = bmc_link_init();
-    if (err == ESP_OK) err = bmc_wifi_stop();
+    if (err == ESP_OK) {
+        err = bmc_wifi_stop();
+        retry_stop = err != ESP_OK;
+        stop_attempt = xTaskGetTickCount();
+    }
     if (err == ESP_OK) {
         random_hex(args.session_token, 16);
         err = bmc_wifi_apply(start_link, &args);
