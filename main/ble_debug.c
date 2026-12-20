@@ -1138,14 +1138,18 @@ fail:
 }
 
 static esp_err_t stop_result = ESP_ERR_NOT_FINISHED;
+static bool host_stopped;
 
 static void stop_task(void *arg)
 {
     (void)arg;
-    int rc = nimble_port_stop();
+    int rc = host_stopped ? 0 : nimble_port_stop();
     esp_err_t result = ESP_FAIL;
     if (!rc) {
-        reset_state();
+        if (!host_stopped) {
+            reset_state();
+            host_stopped = true;
+        }
         /* Deep sleep resets the host; freeing its pools here can abort on outstanding blocks. */
         result = esp_bt_controller_disable();
     }
@@ -1159,17 +1163,25 @@ esp_err_t ble_debug_stop(void)
 {
     if (!jobs) return ESP_OK;
     /* NimBLE waits on its host task; keep the power manager's watchdog alive. */
-    if (!stop_started) {
-        portENTER_CRITICAL(&state_lock);
+    portENTER_CRITICAL(&state_lock);
+    bool start = !stop_started;
+    if (start) {
+        stop_started = true;
+        stop_result = ESP_ERR_NOT_FINISHED;
         adv_synced = false;
         adv_pending = false;
+    }
+    portEXIT_CRITICAL(&state_lock);
+    if (start && xTaskCreate(stop_task, "ble_stop", 4096, NULL, 4, NULL) != pdPASS) {
+        portENTER_CRITICAL(&state_lock);
+        stop_started = false;
         portEXIT_CRITICAL(&state_lock);
-        if (xTaskCreate(stop_task, "ble_stop", 4096, NULL, 4, NULL) != pdPASS)
-            return ESP_ERR_NO_MEM;
-        stop_started = true;
+        return ESP_ERR_NO_MEM;
     }
     portENTER_CRITICAL(&state_lock);
     esp_err_t result = stop_result;
+    /* Report a completed failure once. The next sleep poll can retry. */
+    if (result != ESP_ERR_NOT_FINISHED && result != ESP_OK) stop_started = false;
     portEXIT_CRITICAL(&state_lock);
     return result;
 }

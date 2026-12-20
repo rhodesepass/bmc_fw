@@ -21,7 +21,7 @@ class AdvertisingTests(unittest.TestCase):
         policy = source[source.index("static bool start_advertising("):source.index("static void reset_state(")]
         commands = source[source.index("static esp_err_t cast_command("):source.index("#define HID_READ")]
         reserve = source[source.index("static bool reserve_hci_events("):source.index("esp_err_t ble_debug_init(")]
-        stop = source[source.index("static esp_err_t stop_result"):source.index("esp_err_t ble_debug_stop(")]
+        stop = source[source.index("static esp_err_t stop_result"):source.index("/* Notifications and ATT")]
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "adv_policy_under_test.h").write_text(state + policy + commands + reserve + stop)

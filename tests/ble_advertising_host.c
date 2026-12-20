@@ -197,6 +197,19 @@ static void vTaskDelete(void *task)
     assert(task == NULL);
 }
 
+#define pdPASS 1
+#define ESP_ERR_NO_MEM 5
+static bool jobs = true;
+static unsigned stop_tasks;
+static int xTaskCreate(void (*fn)(void *), const char *name, unsigned size, void *arg,
+                       unsigned priority, void *handle)
+{
+    (void)name; (void)size; (void)priority; (void)handle;
+    ++stop_tasks;
+    fn(arg);
+    return pdPASS;
+}
+
 #include "adv_policy_under_test.h"
 
 static void poll(bool ap)
@@ -331,16 +344,18 @@ int main(void)
     stop_started = sync_retry = false;
     ticks = 0;
 
-    stop_task(NULL);
-    assert(stop_result == ESP_OK && stop_steps == 3);
-    stop_steps = 0;
-    controller_stop_result = ESP_ERR_INVALID_ARG;
-    stop_task(NULL);
-    assert(stop_result == ESP_ERR_INVALID_ARG && stop_steps == 3);
-    stop_steps = 0;
     host_stop_result = 1;
-    stop_task(NULL);
-    assert(stop_result == ESP_FAIL && stop_steps == 1);
+    assert(ble_debug_stop() == ESP_FAIL && stop_steps == 1 && stop_tasks == 1);
+    stop_steps = 0;
+    host_stop_result = 0;
+    controller_stop_result = ESP_ERR_INVALID_ARG;
+    assert(ble_debug_stop() == ESP_ERR_INVALID_ARG && stop_steps == 3 && stop_tasks == 2);
+    stop_steps = 2; /* Never stop the already stopped NimBLE host twice. */
+    controller_stop_result = ESP_OK;
+    assert(ble_debug_stop() == ESP_OK && stop_steps == 3 && stop_tasks == 3);
+    assert(ble_debug_stop() == ESP_OK && stop_tasks == 3);
+    stop_started = false;
+    puts("host and controller stop retries passed");
 
     for (available = 0; available <= CONFIG_BT_NIMBLE_TRANSPORT_EVT_COUNT; ++available) {
         allocated = returned = 0;
