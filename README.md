@@ -4,6 +4,10 @@
 目录操作和文件信息查询。构建、命令行用法、协议及验证范围见
 [wifi-files.md](docs/wifi-files.md)。
 
+`file-bench-status` 中的 `cleanup_unknown=1` 表示未收到有效的独占创建回执。
+此时 `cleanup_error` 非零，样本可能仍在。请在再次启动测试前记录 `path`，
+核实文件归属后再清理。已确认独占创建的样本在测试结束或取消时仍会自动清理。
+
 APP→BMC 控制扩展：运行期 SPI op 4 接收最多 200 字节的控制命令，并在
 回复偏移 96 返回对应命令的文本状态。
 op 5 用于正常 Linux 重启期间请求 FEL。控制请求都校验 boot epoch、CRC、

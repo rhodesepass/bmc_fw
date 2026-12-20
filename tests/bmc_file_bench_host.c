@@ -40,7 +40,7 @@ static void vTaskDelete(void *task) { assert(!task); scheduled = NULL; }
 
 #include "../main/bmc_file_bench.c"
 
-enum { NORMAL, CANCEL_DURING_WRITE, DAMAGE, WRONG_ACK, COLLISION };
+enum { NORMAL, CANCEL_DURING_WRITE, DAMAGE, WRONG_ACK, COLLISION, LOST_CREATE, BAD_CREATE, CANCEL_BEFORE_CREATE };
 static int test_mode;
 static bool created;
 static char path[40];
@@ -81,6 +81,8 @@ static esp_err_t file_exchange(const uint8_t *data, size_t length, uint8_t *repl
         struct stat st;
         assert(!stat(path, &st) && (st.st_mode & 0777) == 0600);
         created = true;
+        if (test_mode == LOST_CREATE) return ESP_FAIL;
+        if (test_mode == BAD_CREATE) result[8] ^= 1;
     } else if (op == FS_WRITE && test_mode == CANCEL_DURING_WRITE) {
         bmc_file_bench_cancel();
     } else if (op == FS_READ && test_mode == DAMAGE) {
@@ -114,14 +116,32 @@ esp_err_t bmc_files_burst(const uint8_t *data, size_t length, uint8_t *reply, si
 
 int main(void)
 {
-    for (test_mode = NORMAL; test_mode <= COLLISION; test_mode++) {
+    for (test_mode = NORMAL; test_mode <= CANCEL_BEFORE_CREATE; test_mode++) {
         stall = true;
         crc_written = crc_read = 0;
         assert(bmc_file_bench_start() == ESP_OK && scheduled);
         assert(bmc_file_bench_start() == ESP_ERR_INVALID_STATE);
         assert(!strcmp(bench.phase, "starting"));
+        if (test_mode == CANCEL_BEFORE_CREATE) bmc_file_bench_cancel();
         scheduled(argument);
-        assert(!created && !scheduled && !bench.active && !bench.cleanup_error);
+        assert(!scheduled && !bench.active);
+        if (test_mode == LOST_CREATE || test_mode == BAD_CREATE) {
+            assert(created && !strcmp(bench.phase, "failed"));
+            assert(bench.error == (test_mode == LOST_CREATE ? ESP_FAIL : ESP_ERR_INVALID_RESPONSE));
+            assert(bench.cleanup_unknown && bench.cleanup_error == ESP_ERR_INVALID_RESPONSE);
+            char status[1024];
+            bmc_file_bench_status(status, sizeof(status));
+            assert(strstr(status, "cleanup_unknown=1") && strstr(status, path));
+            assert(!unlink(path));
+            created = false;
+            puts("create acknowledgement unavailable: cleanup unconfirmed, sample identified");
+            continue;
+        }
+        assert(!created && !bench.cleanup_error && !bench.cleanup_unknown);
+        if (test_mode == CANCEL_BEFORE_CREATE) {
+            assert(!strcmp(bench.phase, "cancelled"));
+            continue;
+        }
         if (test_mode == COLLISION) {
             assert(bench.file_errno == EEXIST && !strcmp(bench.phase, "failed"));
             char saved[4];

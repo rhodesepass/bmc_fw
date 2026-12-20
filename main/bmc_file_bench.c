@@ -46,7 +46,7 @@ static struct bench_status {
     char path[40];
     esp_err_t error, cleanup_error;
     uint32_t file_errno, cleanup_errno;
-    bool active, cancel;
+    bool active, cancel, cleanup_unknown;
 } bench = {.phase = "idle"};
 
 static bool cancel_requested(void)
@@ -84,7 +84,7 @@ void bmc_file_bench_status(char *output, size_t capacity)
              "write_max_gap_us=%lld write_crc32=%08lx write_errors=%lu "
              "read_bytes=%lu read_us=%lld read_kbps=%lu read_min_1s_Bps=%lu "
              "read_max_gap_us=%lld read_crc32=%08lx read_errors=%lu "
-             "error=%d errno=%lu cleanup_error=%d cleanup_errno=%lu path=%s",
+             "error=%d errno=%lu cleanup_error=%d cleanup_errno=%lu cleanup_unknown=%u path=%s",
              state.phase, (unsigned long)state.write.bytes, (long long)state.write.us,
              (unsigned long)kbps(state.write.bytes, state.write.us), (unsigned long)min_write,
              (long long)state.write.max_gap, (unsigned long)state.write.crc, (unsigned long)state.write.errors,
@@ -92,7 +92,7 @@ void bmc_file_bench_status(char *output, size_t capacity)
              (unsigned long)kbps(state.read.bytes, state.read.us), (unsigned long)min_read,
              (long long)state.read.max_gap, (unsigned long)state.read.crc, (unsigned long)state.read.errors,
              state.error, (unsigned long)state.file_errno, state.cleanup_error,
-             (unsigned long)state.cleanup_errno, state.path);
+             (unsigned long)state.cleanup_errno, (unsigned)state.cleanup_unknown, state.path);
 }
 
 void bmc_file_bench_samples(bool write, char *output, size_t capacity)
@@ -214,19 +214,22 @@ static esp_err_t transfer(struct run *run, bool write, bool prepare)
 static void bench_task(void *argument)
 {
     struct run *run = argument;
-    esp_err_t err = cancel_requested() ? ESP_ERR_INVALID_STATE :
-        request(run, CREATE_EXCL, 0, 0, 0, NULL);
+    bool attempted = !cancel_requested();
+    esp_err_t err = attempted ? request(run, CREATE_EXCL, 0, 0, 0, NULL) : ESP_ERR_INVALID_STATE;
     bool owned = err == ESP_OK;
+    // A missing create acknowledgement cannot distinguish a new sample from an existing file.
+    bool uncertain = attempted && !owned && !run->file_errno;
     if (owned) err = transfer(run, true, true);
     if (err == ESP_OK) err = transfer(run, true, false);
     if (err == ESP_OK) err = transfer(run, false, false);
     uint32_t file_errno = run->file_errno;
-    esp_err_t cleanup = ESP_OK;
+    esp_err_t cleanup = uncertain ? ESP_ERR_INVALID_RESPONSE : ESP_OK;
     if (owned) cleanup = request(run, REMOVE_FILE, 0, 0, 0, NULL);
     portENTER_CRITICAL(&bench_lock);
     bench.error = err;
     bench.file_errno = file_errno;
     bench.cleanup_error = cleanup;
+    bench.cleanup_unknown = uncertain;
     bench.cleanup_errno = owned ? run->file_errno : 0;
     bench.phase = bench.cancel ? "cancelled" : err == ESP_OK && cleanup == ESP_OK ? "done" : "failed";
     bench.active = false;
