@@ -93,14 +93,78 @@ static void release_unused_assembly(void)
     free(unused);
 }
 
-static esp_err_t write_pending(uint8_t value)
+typedef struct {
+    bool present;
+    uint8_t value;
+} pending_record_t;
+
+/* local_operation protects the entire transaction, including a retry after
+ * a failed restore. END can have cleared more bits in RAM than in NVS. */
+static pending_record_t guard_before;
+static esp_err_t guard_error;
+
+static esp_err_t read_pending(pending_record_t *record)
+{
+    *record = (pending_record_t){0};
+    nvs_handle_t h;
+    esp_err_t err = nvs_open("app_ota", NVS_READONLY, &h);
+    if (err == ESP_OK) {
+        err = nvs_get_u8(h, "pending", &record->value);
+        nvs_close(h);
+        record->present = err == ESP_OK;
+    }
+    return err == ESP_ERR_NVS_NOT_FOUND ? ESP_OK : err;
+}
+
+static esp_err_t write_pending(uint8_t value, bool present)
 {
     nvs_handle_t h;
     esp_err_t err = nvs_open("app_ota", NVS_READWRITE, &h);
     if (err != ESP_OK) return err;
-    err = nvs_set_u8(h, "pending", value);
+    if (present) {
+        err = nvs_set_u8(h, "pending", value);
+    } else {
+        err = nvs_erase_key(h, "pending");
+    }
     if (err == ESP_OK) err = nvs_commit(h);
     nvs_close(h);
+    return err;
+}
+
+static bool same_pending(pending_record_t a, pending_record_t b)
+{
+    return a.present == b.present && (!a.present || a.value == b.value);
+}
+
+static esp_err_t write_checked(pending_record_t record)
+{
+    esp_err_t err = write_pending(record.value, record.present);
+    if (err != ESP_OK) return err;
+    pending_record_t actual;
+    err = read_pending(&actual);
+    if (err != ESP_OK) return err;
+    return same_pending(record, actual) ? ESP_OK : ESP_ERR_INVALID_STATE;
+}
+
+static esp_err_t restore_pending(void)
+{
+    pending_record_t actual;
+    esp_err_t err = read_pending(&actual);
+    if (err == ESP_OK && !same_pending(guard_before, actual)) err = write_checked(guard_before);
+    portENTER_CRITICAL(&lock);
+    guard_error = err;
+    portEXIT_CRITICAL(&lock);
+    return err;
+}
+
+static esp_err_t replace_pending(uint8_t value)
+{
+    esp_err_t err = read_pending(&guard_before);
+    if (err != ESP_OK) return err;
+    /* ESP-IDF can publish the new value in set_u8 even if set or commit
+     * reports an error. Always preserve the first error for the caller. */
+    err = write_checked((pending_record_t){.present = true, .value = value});
+    if (err != ESP_OK) restore_pending();
     return err;
 }
 
@@ -109,7 +173,7 @@ static esp_err_t persist_guard(void)
     portENTER_CRITICAL(&lock);
     uint8_t value = PENDING_TAG | repair_mask;
     portEXIT_CRITICAL(&lock);
-    esp_err_t err = write_pending(value);
+    esp_err_t err = write_pending(value, true);
     if (err == ESP_OK) pending = true;
     return err;
 }
@@ -365,16 +429,11 @@ esp_err_t app_ota_init(void)
     if (core_err != ESP_OK) return core_err;
     if (!local_operation) local_operation = xSemaphoreCreateMutex();
     if (!local_operation) return ESP_ERR_NO_MEM;
-    nvs_handle_t h;
-    esp_err_t err = nvs_open("app_ota", NVS_READONLY, &h);
-    if (err == ESP_OK) {
-        uint8_t value = 0;
-        err = nvs_get_u8(h, "pending", &value);
-        nvs_close(h);
-        if (err != ESP_OK && err != ESP_ERR_NVS_NOT_FOUND) return err;
-        pending = value != 0;
-        repair_mask = !pending ? 0 : (value & ~NAND_ALL) == PENDING_TAG ? value & NAND_ALL : NAND_ALL;
-    } else if (err != ESP_ERR_NVS_NOT_FOUND) return err;
+    pending_record_t marker;
+    esp_err_t err = read_pending(&marker);
+    if (err != ESP_OK) return err;
+    pending = marker.present && marker.value != 0;
+    repair_mask = !pending ? 0 : (marker.value & ~NAND_ALL) == PENDING_TAG ? marker.value & NAND_ALL : NAND_ALL;
     app_ota_seal(&idle);
     idle_request.arg = 1;
     app_ota_seal(&idle_request);
@@ -391,6 +450,13 @@ esp_err_t app_ota_init(void)
     return ESP_OK;
 }
 bool app_ota_pending(void) { return pending; }
+bool app_ota_guard_uncertain(void)
+{
+    portENTER_CRITICAL(&lock);
+    bool uncertain = guard_error != ESP_OK;
+    portEXIT_CRITICAL(&lock);
+    return uncertain;
+}
 void app_ota_get_status(app_ota_status_t *out)
 {
     portENTER_CRITICAL(&lock);
@@ -676,11 +742,15 @@ static esp_err_t command_locked(const char *cmd, char *response, size_t capacity
         portENTER_CRITICAL(&lock);
         uint8_t repair = repair_mask;
         portEXIT_CRITICAL(&lock);
-        snprintf(response, capacity, "pending=%u requested=%u stage=%lu state=%lu session=%lu ack=%lu consumed=%lu durable=%lu error=%lu bmc_staged=%u bmc_committed=%u repair=%u finished=%u",
+        snprintf(response, capacity, "pending=%u requested=%u stage=%lu state=%lu session=%lu ack=%lu consumed=%lu durable=%lu error=%lu bmc_staged=%u bmc_committed=%u repair=%u finished=%u guard_error=%ld",
                  pending, requested, (unsigned long)s.stage, (unsigned long)s.state, (unsigned long)s.session,
                  (unsigned long)s.acknowledged_seq, (unsigned long)s.consumed, (unsigned long)s.durable, (unsigned long)s.error,
-                 bmc_ota_staged(), bmc_ota_committed(), repair, transaction_finished);
+                 bmc_ota_staged(), bmc_ota_committed(), repair, transaction_finished, (long)guard_error);
         return ESP_OK;
+    }
+    if (guard_error != ESP_OK && strcmp(cmd, "ota-finish")) {
+        snprintf(response, capacity, "OTA guard recovery required: retry ota-finish");
+        return ESP_ERR_INVALID_STATE;
     }
     if (!strcmp(cmd, "ota-finish")) {
         portENTER_CRITICAL(&lock);
@@ -693,15 +763,11 @@ static esp_err_t command_locked(const char *cmd, char *response, size_t capacity
         if (!finished && expects_bmc != bmc_ota_staged()) err = ESP_ERR_INVALID_STATE;
         /* END has verified every NAND image. Clear the durable guard before switching
          * slots, but continue blocking normal boot in RAM until the switch succeeds. */
-        if (err == ESP_OK && !finished) err = write_pending(false);
-        bool retry_finish = false;
+        if (err == ESP_OK && !finished && guard_error != ESP_OK) err = restore_pending();
+        if (err == ESP_OK && !finished) err = replace_pending(0);
         if (err == ESP_OK && !finished && expects_bmc) {
             err = bmc_ota_commit();
-            if (err != ESP_OK) {
-                /* If restoring the guard fails, do not allow more writes until a
-                 * fresh preparation or a retry of this exact finish. */
-                retry_finish = persist_guard() != ESP_OK;
-            }
+            if (err != ESP_OK) restore_pending();
         }
         if (err == ESP_OK) {
             portENTER_CRITICAL(&lock);
@@ -709,7 +775,7 @@ static esp_err_t command_locked(const char *cmd, char *response, size_t capacity
             published = &idle;
             transaction_finished = true;
             portEXIT_CRITICAL(&lock);
-        } else if (!retry_finish && !bmc_ota_committed()) {
+        } else if (guard_error == ESP_OK && !bmc_ota_committed()) {
             portENTER_CRITICAL(&lock);
             finishing = false;
             portEXIT_CRITICAL(&lock);

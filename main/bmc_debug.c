@@ -380,8 +380,14 @@ static esp_err_t run_command(uint32_t ble_owner, const char *request, char *resp
     }
     if (!strcmp(request, "boot") || !strcmp(request, "fel") ||
         !strcmp(request, "reset") || !strcmp(request, "hold") ||
-        !strcmp(request, "c3-download") || !strcmp(request, "rescue-download"))
+        !strcmp(request, "c3-download") || !strcmp(request, "rescue-download")) {
+        /* A mode change could discard the only copy of the pre-clear marker. */
+        if (app_ota_guard_uncertain()) {
+            snprintf(response, capacity, "OTA guard recovery required: check ota-status");
+            return ESP_ERR_INVALID_STATE;
+        }
         boot_decided = true;
+    }
     if (!strncmp(request, "wifi-", 5))
         return bmc_link_ble_command(ble_owner, request, response, capacity);
     if (!strcmp(request, "ota") || !strncmp(request, "ota-", 4)) {

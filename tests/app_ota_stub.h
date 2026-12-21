@@ -9,6 +9,8 @@
 #define portYIELD_FROM_ISR() ((void)0)
 #define NVS_READONLY 0
 #define NVS_READWRITE 1
+#define ESP_ERR_NVS_NOT_FOUND 11
+#define ESP_ERR_NVS_REMOVE_FAILED 12
 typedef int portMUX_TYPE;
 typedef int BaseType_t;
 typedef int nvs_handle_t;
@@ -16,13 +18,57 @@ typedef struct httpd_req httpd_req_t;
 typedef void *QueueHandle_t;
 static uint8_t mock_pending;
 static uint8_t staged_pending;
-static bool nvs_fail_commit;
+static bool mock_present = true, staged_present;
+static bool nvs_immediate, nvs_fail_commit;
+static int fail_write, fail_read;
+static bool fail_remove;
 static unsigned mock_slot;
 static int mock_hold;
 static int nvs_open(const char *s, int mode, nvs_handle_t *h) { (void)s; (void)mode; *h = 1; return ESP_OK; }
-static int nvs_get_u8(nvs_handle_t h, const char *s, uint8_t *v) { (void)h; (void)s; *v=mock_pending; return ESP_OK; }
-static int nvs_set_u8(nvs_handle_t h, const char *s, uint8_t v) { (void)h; (void)s; staged_pending=v; return ESP_OK; }
-static int nvs_commit(nvs_handle_t h) { (void)h; if(nvs_fail_commit)return ESP_ERR_INVALID_STATE;mock_pending=staged_pending;return ESP_OK; }
+static int nvs_get_u8(nvs_handle_t h, const char *s, uint8_t *v)
+{
+    assert(h == 1 && !strcmp(s, "pending"));
+    if (fail_read && !--fail_read) return ESP_ERR_TIMEOUT;
+    if (!mock_present) return ESP_ERR_NVS_NOT_FOUND;
+    *v = mock_pending;
+    return ESP_OK;
+}
+static int mock_write(bool present, uint8_t value)
+{
+    if (fail_write && !--fail_write) return ESP_ERR_NO_MEM;
+    staged_pending = value;
+    staged_present = present;
+    if (nvs_immediate) {
+        mock_pending = value;
+        mock_present = present;
+    }
+    if (fail_remove) {
+        fail_remove = false;
+        return ESP_ERR_NVS_REMOVE_FAILED;
+    }
+    return ESP_OK;
+}
+static int nvs_set_u8(nvs_handle_t h, const char *s, uint8_t v)
+{
+    assert(h == 1 && !strcmp(s, "pending"));
+    return mock_write(true, v);
+}
+static int nvs_erase_key(nvs_handle_t h, const char *s)
+{
+    assert(h == 1 && !strcmp(s, "pending"));
+    return mock_write(false, 0);
+}
+static int nvs_commit(nvs_handle_t h)
+{
+    assert(h == 1);
+    if (nvs_fail_commit) {
+        nvs_fail_commit = false;
+        return ESP_ERR_INVALID_STATE;
+    }
+    mock_pending = staged_pending;
+    mock_present = staged_present;
+    return ESP_OK;
+}
 static void nvs_close(nvs_handle_t h) { (void)h; }
 static size_t queue_size;
 static uint8_t queued_slots[4][64];
@@ -65,7 +111,6 @@ static const char *esp_err_to_name(int e) { return e ? "ERROR" : "OK"; }
 static void xQueueReset(QueueHandle_t q) { (void)q; queue_count = queue_head = 0; }
 void vTaskDelay(int ticks) { (void)ticks; }
 
-#define ESP_ERR_NVS_NOT_FOUND 11
 static void vQueueDelete(QueueHandle_t q) { (void)q; }
 
 static unsigned signal_count;
