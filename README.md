@@ -40,9 +40,9 @@ BLE 调试为单连接加密服务。引脚配置见
 
 OTA 支持 D1s `boot/rootfs/opensbi` 和 ESP `bmc`。系统分区由内嵌的 srgnboot 直接更新。首级以 HELLO 1 探测请求，HELLO 2 就绪后客户端直接上传系统镜像。首次切换协议先单独升级 ESP 并重启。CH32 固件与 srgnboot 同属 ESP 应用。首级在 APP READY 前经 SPI0 op 8 按偏移取最多 1952 字节，校验完整摘要后刷写。独立目标 6 已停用。
 ESP 应用写入备用槽，校验后暂存，`ota-finish` 提交，`ota-reboot` 重启。
-分帧升级提交失败后请检查 `ota-status` 的 `guard_error`。非零表示保护状态仍待恢复，
+分帧升级准备、分区传输或提交失败后请检查 `ota-status` 的 `guard_error`。非零表示保护状态仍待恢复，
 请保持供电并按[分帧升级与中断恢复](docs/ota-recovery.md)处理。
-分帧自更新未完成且连续 120 秒没有进度时，BMC 保持 pending 并重启进救援。ESP OTA 保留 bootloader 和分区表。
+保护状态已确认、分帧自更新未完成且连续 120 秒没有进度时，BMC 保持 pending 并重启进救援。ESP OTA 保留 bootloader 和分区表。
 
 ## 日期和时间
 

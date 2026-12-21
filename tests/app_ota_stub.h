@@ -20,11 +20,17 @@ static uint8_t mock_pending;
 static uint8_t staged_pending;
 static bool mock_present = true, staged_present;
 static bool nvs_immediate, nvs_fail_commit;
-static int fail_write, fail_read;
+static int fail_write, fail_read, fail_open;
 static bool fail_remove;
 static unsigned mock_slot;
 static int mock_hold;
-static int nvs_open(const char *s, int mode, nvs_handle_t *h) { (void)s; (void)mode; *h = 1; return ESP_OK; }
+static int nvs_open(const char *s, int mode, nvs_handle_t *h)
+{
+    assert(!strcmp(s, "app_ota"));
+    if (mode == NVS_READONLY && fail_open && !--fail_open) return ESP_ERR_TIMEOUT;
+    *h = 1;
+    return ESP_OK;
+}
 static int nvs_get_u8(nvs_handle_t h, const char *s, uint8_t *v)
 {
     assert(h == 1 && !strcmp(s, "pending"));

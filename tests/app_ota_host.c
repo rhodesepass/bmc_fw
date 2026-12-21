@@ -54,7 +54,7 @@ esp_err_t bmc_ota_commit(void)
 }
 esp_err_t bmc_ota_reboot(void)
 { if(!committed_bmc)return ESP_ERR_INVALID_STATE; bmc_reboots++; return ESP_OK; }
-static void upload(app_ota_frame_t *f)
+static esp_err_t upload_result(app_ota_frame_t *f)
 {
     app_ota_seal(f);
     for (uint32_t off = 0; off < sizeof(*f);) {
@@ -63,9 +63,15 @@ static void upload(app_ota_frame_t *f)
         if (n > 16) n = 16;
         memcpy(fragment, &off, 4);
         memcpy(fragment + 4, (uint8_t *)f + off, n);
-        assert(app_ota_upload(fragment, n + 4) == ESP_OK);
+        esp_err_t err = app_ota_upload(fragment, n + 4);
+        if (err != ESP_OK) return err;
         off += n;
     }
+    return ESP_OK;
+}
+static void upload(app_ota_frame_t *f)
+{
+    assert(upload_result(f) == ESP_OK);
 }
 static void ack(uint32_t seq, uint32_t consumed, uint32_t durable)
 {
@@ -160,6 +166,9 @@ static void test_finish_guard(void)
     assert(app_ota_command("ota-reboot", msg, sizeof(msg)) == ESP_ERR_INVALID_STATE);
     app_ota_frame_t *frame;
     assert(app_ota_http_acquire(&frame) == ESP_ERR_INVALID_STATE);
+    fail_open = 1;
+    assert(app_ota_command(finish, msg, sizeof(msg)) == ESP_ERR_TIMEOUT);
+    assert(guard_error == ESP_ERR_TIMEOUT && !bmc_attempts && finishing);
     fail_read = 1;
     assert(app_ota_command(finish, msg, sizeof(msg)) == ESP_ERR_TIMEOUT);
     assert(guard_error == ESP_ERR_TIMEOUT && !bmc_attempts && finishing);
@@ -362,6 +371,131 @@ static void transfer_nand(uint32_t dest, bool interrupted)
     upload(&f);
     ack(seq, size, size);
     assert(status.state == 4);
+}
+
+static void start_with_marker(bool present, uint8_t value)
+{
+    app_ota_normal_boot();
+    assert(!guard_error && !assembly);
+    transaction_finished = staged_bmc = committed_bmc = false;
+    bmc_total = bmc_commits = bmc_reboots = bmc_attempts = 0;
+    bmc_end_error = bmc_commit_error = ESP_OK;
+    mock_hold = mock_slot = 0;
+    mock_pending = value;
+    mock_present = present;
+    incoming = NULL;
+    assert(app_ota_init() == ESP_OK);
+}
+
+static void test_prepare_guard(void)
+{
+    char msg[256];
+    nvs_immediate = true;
+    const char *commands[] = {"ota", "ota-rescue", "ota-bmc", "ota-abort"};
+    const pending_record_t prior[] = {{false, 0}, {true, 0}, {true, 1}, {true, 0x85}};
+    for (size_t i = 0; i < sizeof(commands) / sizeof(commands[0]); i++) {
+        const char *cmd = commands[i];
+        for (size_t j = 0; j < sizeof(prior) / sizeof(prior[0]); j++) {
+            start_with_marker(prior[j].present, prior[j].value);
+            uint8_t mask = repair_mask;
+            fail_read = 1;
+            assert(app_ota_command(cmd, msg, sizeof(msg)) == ESP_ERR_TIMEOUT);
+            fail_write = 1;
+            assert(app_ota_command(cmd, msg, sizeof(msg)) == ESP_ERR_NO_MEM);
+            assert(mock_present == prior[j].present && mock_pending == prior[j].value);
+            nvs_fail_commit = true;
+            assert(app_ota_command(cmd, msg, sizeof(msg)) == ESP_ERR_INVALID_STATE);
+            assert(mock_present == prior[j].present && mock_pending == prior[j].value);
+            fail_remove = true;
+            assert(app_ota_command(cmd, msg, sizeof(msg)) == ESP_ERR_NVS_REMOVE_FAILED);
+            assert(mock_present == prior[j].present && mock_pending == prior[j].value);
+            assert(!guard_error && app_ota_pending() == (prior[j].value != 0));
+            assert(!requested && !assembly && !mock_hold && !mock_slot && repair_mask == mask);
+
+            if (mock_pending != (PENDING_TAG | mask)) {
+                nvs_fail_commit = true;
+                fail_write = 2;
+                assert(app_ota_command(cmd, msg, sizeof(msg)) == ESP_ERR_INVALID_STATE);
+                assert(app_ota_guard_uncertain() && app_ota_pending() && guard_error == ESP_ERR_NO_MEM);
+                assert(app_ota_command("ota-status", msg, sizeof(msg)) == ESP_OK);
+                assert(strstr(msg, "pending=1") && strstr(msg, "guard_error=3"));
+                assert(app_ota_command("ota-finish", msg, sizeof(msg)) == ESP_ERR_INVALID_STATE);
+                assert(app_ota_command("ota-reboot", msg, sizeof(msg)) == ESP_ERR_INVALID_STATE);
+                fail_open = 1;
+                assert(app_ota_command(cmd, msg, sizeof(msg)) == ESP_ERR_TIMEOUT);
+                fail_read = 1;
+                assert(app_ota_command(cmd, msg, sizeof(msg)) == ESP_ERR_TIMEOUT);
+                fail_read = 2;
+                assert(app_ota_command(cmd, msg, sizeof(msg)) == ESP_ERR_TIMEOUT);
+                assert(mock_present == prior[j].present && mock_pending == prior[j].value);
+                assert(app_ota_guard_uncertain() && !requested && !assembly && !mock_hold && !mock_slot);
+            }
+            assert(app_ota_command(cmd, msg, sizeof(msg)) == ESP_OK);
+            assert(!guard_error && mock_present && mock_pending == (PENDING_TAG | mask));
+            assert(repair_mask == mask && pending && mock_hold == 1 && !bmc_attempts);
+            assert(mock_slot == (i < 2) && requested == (i != 3));
+        }
+        printf("prepare %s: absent / zero / legacy / mask 5; snapshot, set, commit, remove, recovery and retry passed\n", cmd);
+    }
+
+    start_with_marker(true, 0);
+    stage_bmc_image(true);
+    char combine[96];
+    snprintf(combine, sizeof(combine), "ota-combine %08x 5 %064x", 99, 0);
+    const char *staged[] = {"ota-abort", "ota-bmc", combine};
+    for (size_t i = 0; i < sizeof(staged) / sizeof(staged[0]); i++) {
+        nvs_fail_commit = true;
+        assert(app_ota_command(staged[i], msg, sizeof(msg)) == ESP_ERR_INVALID_STATE);
+        assert(mock_hold == 1 && !mock_slot && staged_bmc && local_mode && status.state == 4);
+    }
+    assert(app_ota_command(combine, msg, sizeof(msg)) == ESP_OK && staged_bmc);
+    assert(app_ota_command("ota-abort", msg, sizeof(msg)) == ESP_OK && !staged_bmc);
+    puts("prepare: abort, replacement and combine errors retained staged BMC; explicit retry passed");
+}
+
+static void test_begin_guard(void)
+{
+    char msg[256];
+    start_with_marker(true, 0);
+    transfer_nand(1, false);
+    assert(!repair_mask && mock_pending == 0x81);
+    app_ota_frame_t f = {.op=10, .session=43, .seq=1, .length=40};
+    f.payload[0] = 3;
+    f.payload[4] = 3;
+    nvs_fail_commit = true;
+    assert(upload_result(&f) == ESP_ERR_INVALID_STATE);
+    assert(!repair_mask && mock_pending == 0x81 && status.session == 42 && status.state == 4);
+    assert(!queued && !ingress_busy && published == &idle_request);
+    fail_remove = true;
+    assert(upload_result(&f) == ESP_ERR_NVS_REMOVE_FAILED && !repair_mask && mock_pending == 0x81);
+    nvs_fail_commit = true;
+    fail_write = 2;
+    assert(upload_result(&f) == ESP_ERR_INVALID_STATE && app_ota_guard_uncertain());
+    assert(!repair_mask && mock_pending == 0x84 && !queued && !ingress_busy);
+    assert(upload_result(&f) == ESP_ERR_INVALID_STATE && !app_ota_fast_available());
+    assert(app_ota_command("ota-finish", msg, sizeof(msg)) == ESP_ERR_INVALID_STATE);
+    fail_write = 2;
+    assert(app_ota_command("ota", msg, sizeof(msg)) == ESP_ERR_NO_MEM);
+    assert(mock_pending == 0x81 && !guard_error && !repair_mask && mock_hold == 1);
+    upload(&f);
+    assert(queued && repair_mask == 4 && mock_pending == 0x84 && published->session == 43);
+    puts("NAND BEGIN: previous durable bit 1 restored, bit 4 published only after confirmed retry");
+
+    start_with_marker(true, 0);
+    assert(app_ota_command("ota-bmc", msg, sizeof(msg)) == ESP_OK);
+    uint32_t size = 288;
+    memcpy(f.payload, &size, 4);
+    f.payload[4] = APP_OTA_TARGET_BMC;
+    app_ota_seal(&f);
+    assert(app_ota_submit_frame((uint8_t *)&f, sizeof(f)) == ESP_OK && queued);
+    nvs_fail_commit = true;
+    fail_open = 2;
+    assert(app_ota_command("ota-abort", msg, sizeof(msg)) == ESP_ERR_INVALID_STATE);
+    assert(guard_error == ESP_ERR_TIMEOUT && app_ota_pending());
+    receive_one();
+    assert(!queued && status.state == 5 && bmc_total == 0 && mock_hold == 1);
+    assert(app_ota_command("ota-abort", msg, sizeof(msg)) == ESP_OK && !guard_error);
+    puts("prepare: queued BMC BEGIN did not start a write while rollback was unconfirmed");
 }
 
 static void test_nand_repair(void)
@@ -714,6 +848,8 @@ int main(void)
     assert(app_ota_command("ota-abort",msg,sizeof(msg))==ESP_OK);
     test_local_reset();
     test_fast_ota();
+    test_prepare_guard();
+    test_begin_guard();
     puts("BMC local BLE/HTTP frames, duplicate ACKs, staging, mixed transactions and explicit reboot passed");
     puts("standalone touch rejection, SPL rejection, DATA durability and END success/failure passed");
     puts("HTTP full-frame credit, exact retry, ingress ownership and reset generation passed");

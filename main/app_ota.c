@@ -102,6 +102,7 @@ typedef struct {
  * a failed restore. END can have cleared more bits in RAM than in NVS. */
 static pending_record_t guard_before;
 static esp_err_t guard_error;
+static bool guard_clearing;
 
 static esp_err_t read_pending(pending_record_t *record)
 {
@@ -161,6 +162,7 @@ static esp_err_t replace_pending(uint8_t value)
 {
     esp_err_t err = read_pending(&guard_before);
     if (err != ESP_OK) return err;
+    guard_clearing = value == 0;
     /* ESP-IDF can publish the new value in set_u8 even if set or commit
      * reports an error. Always preserve the first error for the caller. */
     err = write_checked((pending_record_t){.present = true, .value = value});
@@ -168,13 +170,18 @@ static esp_err_t replace_pending(uint8_t value)
     return err;
 }
 
-static esp_err_t persist_guard(void)
+static esp_err_t persist_guard(uint8_t new_bit)
 {
     portENTER_CRITICAL(&lock);
-    uint8_t value = PENDING_TAG | repair_mask;
+    uint8_t value = PENDING_TAG | repair_mask | new_bit;
     portEXIT_CRITICAL(&lock);
-    esp_err_t err = write_pending(value, true);
-    if (err == ESP_OK) pending = true;
+    esp_err_t err = replace_pending(value);
+    if (err == ESP_OK) {
+        portENTER_CRITICAL(&lock);
+        pending = true;
+        repair_mask |= new_bit;
+        portEXIT_CRITICAL(&lock);
+    }
     return err;
 }
 
@@ -364,6 +371,14 @@ static void receive_local(const rx_item_t *item, app_ota_frame_t *f)
     bool current = item->generation == epoch && local_mode && requested && queued &&
                    last_local && last_local->crc == item->crc &&
                    !memcmp(last_local, item->header, sizeof(item->header));
+    /* A failed preparation can race a queued local frame. Do not touch
+     * flash or discard the staged descriptor until the guard is known. */
+    if (current && guard_error != ESP_OK) {
+        queued = false;
+        status.state = 5;
+        status.error = (uint32_t)guard_error;
+        current = false;
+    }
     /* Reset can release the outgoing slot while flash operations are still running. */
     if (current) *f = *last_local;
     portEXIT_CRITICAL(&lock);
@@ -449,7 +464,13 @@ esp_err_t app_ota_init(void)
     }
     return ESP_OK;
 }
-bool app_ota_pending(void) { return pending; }
+bool app_ota_pending(void)
+{
+    portENTER_CRITICAL(&lock);
+    bool blocked = pending || guard_error != ESP_OK;
+    portEXIT_CRITICAL(&lock);
+    return blocked;
+}
 bool app_ota_guard_uncertain(void)
 {
     portENTER_CRITICAL(&lock);
@@ -476,12 +497,13 @@ static esp_err_t publish_assembly(const app_ota_status_t *snapshot, uint32_t gen
     if (bit) xSemaphoreTake(local_operation, portMAX_DELAY);
     portENTER_CRITICAL(&lock);
     esp_err_t err = ESP_OK;
-    if (dest && combined_mask && !(bit & remaining_mask)) {
+    if (guard_error != ESP_OK) {
+        err = ESP_ERR_INVALID_STATE;
+    } else if (dest && combined_mask && !(bit & remaining_mask)) {
         err = ESP_ERR_INVALID_ARG;
     } else if (bit && generation == epoch && requested && !finishing && !queued) {
-        repair_mask |= bit;
         portEXIT_CRITICAL(&lock);
-        err = persist_guard();
+        err = persist_guard(bit);
         portENTER_CRITICAL(&lock);
     }
     if (!requested || finishing || queued || generation != epoch || status.stage != snapshot->stage)
@@ -532,7 +554,7 @@ esp_err_t app_ota_upload(const uint8_t *data, size_t len)
     if (!data || len <= 4 || len > 244) return ESP_ERR_INVALID_SIZE;
     memcpy(&offset, data, 4);
     portENTER_CRITICAL(&lock);
-    if (!requested || finishing || !status.stage || queued || status.state == 5 ||
+    if (!requested || finishing || guard_error != ESP_OK || !status.stage || queued || status.state == 5 ||
         http_leased || ingress_busy || upload_owner == UPLOAD_HTTP) {
         portEXIT_CRITICAL(&lock); return ESP_ERR_INVALID_STATE;
     }
@@ -556,7 +578,7 @@ esp_err_t app_ota_http_acquire(app_ota_frame_t **frame)
     if (!frame) return ESP_ERR_INVALID_ARG;
     portENTER_CRITICAL(&lock);
     if (http_leased || ingress_busy || assembled || upload_owner == UPLOAD_BLE ||
-        !requested || finishing || !status.stage || status.state == 5) {
+        !requested || finishing || guard_error != ESP_OK || !status.stage || status.state == 5) {
         portEXIT_CRITICAL(&lock);
         return ESP_ERR_INVALID_STATE;
     }
@@ -579,7 +601,7 @@ void app_ota_http_release(void)
 
 static bool fast_ready(void)
 {
-    return fast_capable && requested && !local_mode && !finishing && status.stage == 2 &&
+    return fast_capable && requested && !local_mode && !finishing && guard_error == ESP_OK && status.stage == 2 &&
            (target == 1 || target == 2 || target == 3 || target == 5);
 }
 
@@ -689,7 +711,7 @@ esp_err_t app_ota_submit_frame(const uint8_t *data, size_t len)
     memcpy(&session_id, data + 8, 4); memcpy(&sequence, data + 12, 4);
     portENTER_CRITICAL(&lock);
     bool borrowed = data == (const uint8_t *)assembly;
-    if (!requested || finishing || !status.stage || status.state == 5 || ingress_busy || fast.pending ||
+    if (!requested || finishing || guard_error != ESP_OK || !status.stage || status.state == 5 || ingress_busy || fast.pending ||
         upload_owner == UPLOAD_BLE || assembled || borrowed != http_leased ||
         (borrowed && http_epoch != epoch)) {
         portEXIT_CRITICAL(&lock); return ESP_ERR_INVALID_STATE;
@@ -743,13 +765,16 @@ static esp_err_t command_locked(const char *cmd, char *response, size_t capacity
         uint8_t repair = repair_mask;
         portEXIT_CRITICAL(&lock);
         snprintf(response, capacity, "pending=%u requested=%u stage=%lu state=%lu session=%lu ack=%lu consumed=%lu durable=%lu error=%lu bmc_staged=%u bmc_committed=%u repair=%u finished=%u guard_error=%ld",
-                 pending, requested, (unsigned long)s.stage, (unsigned long)s.state, (unsigned long)s.session,
+                 app_ota_pending(), requested, (unsigned long)s.stage, (unsigned long)s.state, (unsigned long)s.session,
                  (unsigned long)s.acknowledged_seq, (unsigned long)s.consumed, (unsigned long)s.durable, (unsigned long)s.error,
                  bmc_ota_staged(), bmc_ota_committed(), repair, transaction_finished, (long)guard_error);
         return ESP_OK;
     }
-    if (guard_error != ESP_OK && strcmp(cmd, "ota-finish")) {
-        snprintf(response, capacity, "OTA guard recovery required: retry ota-finish");
+    bool preparing = !strcmp(cmd, "ota-bmc") || !strcmp(cmd, "ota") || !strcmp(cmd, "ota-rescue") ||
+                     !strcmp(cmd, "ota-abort") || !strncmp(cmd, "ota-combine ", 12);
+    if (guard_error != ESP_OK && (guard_clearing ? strcmp(cmd, "ota-finish") != 0 : !preparing)) {
+        snprintf(response, capacity, "OTA guard recovery required: retry %s",
+                 guard_clearing ? "ota-finish" : "preparation");
         return ESP_ERR_INVALID_STATE;
     }
     if (!strcmp(cmd, "ota-finish")) {
@@ -782,8 +807,7 @@ static esp_err_t command_locked(const char *cmd, char *response, size_t capacity
         }
     } else if (!strcmp(cmd, "ota-reboot")) {
         err = transaction_finished && !pending ? bmc_ota_reboot() : ESP_ERR_INVALID_STATE;
-    } else if (!strcmp(cmd, "ota-bmc") || !strcmp(cmd, "ota") || !strcmp(cmd, "ota-rescue") ||
-               !strcmp(cmd, "ota-abort") || !strncmp(cmd, "ota-combine ", 12)) {
+    } else if (preparing) {
         if (bmc_ota_committed()) return ESP_ERR_INVALID_STATE;
         bool local = !strcmp(cmd, "ota-bmc"), aborting = !strcmp(cmd, "ota-abort");
         uint8_t targets = 0;
@@ -805,7 +829,8 @@ static esp_err_t command_locked(const char *cmd, char *response, size_t capacity
         if (unfinished_local && !local && !aborting) return ESP_ERR_INVALID_STATE;
         if (!aborting) err = reserve_assembly();
         /* Never stop the running D1s or discard a staged image until recovery is durable. */
-        if (err == ESP_OK) err = persist_guard();
+        if (err == ESP_OK && guard_error != ESP_OK) err = restore_pending();
+        if (err == ESP_OK) err = persist_guard(0);
         if (err == ESP_OK && (local || aborting)) err = bmc_ota_stage_abort();
         if (err == ESP_OK) err = spl_nand_hold();
         if (err == ESP_OK) {

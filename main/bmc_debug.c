@@ -381,7 +381,7 @@ static esp_err_t run_command(uint32_t ble_owner, const char *request, char *resp
     if (!strcmp(request, "boot") || !strcmp(request, "fel") ||
         !strcmp(request, "reset") || !strcmp(request, "hold") ||
         !strcmp(request, "c3-download") || !strcmp(request, "rescue-download")) {
-        /* A mode change could discard the only copy of the pre-clear marker. */
+        /* A mode change could discard the only copy of the original marker. */
         if (app_ota_guard_uncertain()) {
             snprintf(response, capacity, "OTA guard recovery required: check ota-status");
             return ESP_ERR_INVALID_STATE;
@@ -771,7 +771,8 @@ static void check_stalled_bmc_upload(void)
     static int64_t since;
     app_ota_status_t s;
     app_ota_get_status(&s);
-    if (!app_ota_pending() || s.stage != APP_OTA_STAGE_BMC || s.state == 4 || bmc_ota_committed()) {
+    if (!app_ota_pending() || app_ota_guard_uncertain() || s.stage != APP_OTA_STAGE_BMC ||
+        s.state == 4 || bmc_ota_committed()) {
         since = 0;
         return;
     }
