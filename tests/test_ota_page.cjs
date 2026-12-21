@@ -20,12 +20,22 @@ async function trial(target, mode) {
     element('file').files = [{size: data.length, arrayBuffer: async () => data.buffer}];
     if (mode === 'combined') element('extraBoot').files = element('file').files;
     const commands = [];
-    let last;
+    let last, recheckDisabled, betweenTargets;
+    let firmwareQueries = 0;
     async function fetch(path, options) {
         if (path === '/v1/capabilities') return new Response('{"ota_fast_batch":1}');
         if (path === '/v1/bmc/firmware') {
             child.stdin.write(mode === 'previous' && !last ? 'seed\n' : 'status\n');
             last = JSON.parse((await replies.next()).value);
+            ++firmwareQueries;
+            if (firmwareQueries === 2 && ['recheck', 'unexpected', 'unknown'].includes(mode)) {
+                // Keep the final status read pending while a queued click runs.
+                await new Promise(resolve => setImmediate(resolve));
+                recheckDisabled = element('abort').disabled;
+                element('abort').onclick();
+                if (mode === 'unexpected') return new Response('{"staged":true,"committed":false}');
+                if (mode === 'unknown') return new Response('{}');
+            }
             return new Response(JSON.stringify({staged: Boolean(last.staged), committed: Boolean(last.committed)}));
         }
         const action = path === '/v1/control' ? options.body :
@@ -38,6 +48,7 @@ async function trial(target, mode) {
             return new Response('OK ' + (mode === 'stale' ? line.value.replace(/session=\d+/, 'session=0') : line.value));
         }
         last = JSON.parse(line.value);
+        if (action.startsWith('ota-combine ')) betweenTargets = !element('abort').disabled;
         if (mode === 'early' && path === '/v1/channels/ota' && options.body[4] === 12) {
             assert.equal(element('abort').disabled, false);
             element('abort').onclick();
@@ -62,6 +73,27 @@ async function trial(target, mode) {
             TextEncoder, TextDecoder, setTimeout, clearTimeout
         });
         await element('start').onclick();
+        if (target === 5) {
+            assert.deepEqual(commands, ['ota']);
+            assert.equal(firmwareQueries, 0);
+            assert.equal(element('boot').disabled, true);
+            assert.match(element('notice').textContent, /未写入 NAND/);
+            console.log('verify only', commands);
+            return;
+        }
+        if (mode === 'combined') assert.equal(betweenTargets, true);
+        if (['recheck', 'unexpected', 'unknown'].includes(mode)) {
+            assert.equal(firmwareQueries, 2);
+            assert.equal(recheckDisabled, true, 'abort must be disabled before the final query');
+            assert.equal(element('abort').disabled, true);
+            if (mode !== 'recheck') {
+                assert.deepEqual(commands, ['ota']);
+                assert.equal(element('boot').disabled, true);
+                assert.match(element('notice').textContent, /停止提交|暂存状态未知/);
+                console.log(mode, 'blocked', commands);
+                return;
+            }
+        }
         const bmc = target === 7;
         const early = mode === 'early';
         const query = mode === 'lost' || mode === 'stale';
@@ -75,7 +107,7 @@ async function trial(target, mode) {
         assert.equal(element('boot').disabled, early || mode === 'stale');
         const notice = element('notice').textContent;
         assert(notice.includes(early ? '已中止' : mode === 'stale' ? '提交结果未确认' : '已提交'), notice);
-        console.log('BMC-53', mode, commands.join(' → '), 'notice=' + notice);
+        console.log('OTA', target, mode, commands.join(' → '), 'notice=' + notice);
     } finally {
         child.stdin.end();
         const [rc] = await exited;
@@ -86,6 +118,8 @@ async function trial(target, mode) {
 (async () => {
     await trial(1, 'previous');
     await trial(7, 'combined');
+    await trial(5, 'verify');
+    for (const mode of ['recheck', 'unexpected', 'unknown']) await trial(1, mode);
     for (const target of [1, 7]) for (const mode of ['normal', 'early', 'late', 'lost', 'stale'])
         await trial(target, mode);
 })().catch(error => { console.error(error); process.exitCode = 1; });

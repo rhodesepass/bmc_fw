@@ -254,9 +254,6 @@
   }
 
   async function commit(session, bmc) {
-    if(cancelled) throw Error('用户中止');
-    abortable=false;
-    controls();
     notice('正在提交更新，提交期间无法中止…');
     try {
       await control('ota-finish');
@@ -370,8 +367,15 @@
           session=await upload(entry.image,entry.target);
         }
       }
-      if(!cancelled && !bmc && target!==5 && await bmcStaged())
-        throw Error('设备出现本轮未选择的 BMC 暂存，停止提交');
+      // Honour a click received while the last END was still in flight.
+      // No more images remain, so freeze cancellation before the next await.
+      if(cancelled) throw Error('用户中止');
+      abortable=false;
+      controls();
+      if(!bmc && target!==5) {
+        notice('正在核对更新目标，无法中止…');
+        if(await bmcStaged()) throw Error('设备出现本轮未选择的 BMC 暂存，停止提交');
+      }
       if(target!==5) await commit(session,Boolean(bmc)); else notice('END 已确认，传输及 SHA256 校验通过；未写入 NAND，保持更新模式。');
     } catch(e){notice(`更新未完成：${e.message}`);} finally{
       abortable=false;controls();
