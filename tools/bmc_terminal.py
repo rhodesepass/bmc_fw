@@ -110,6 +110,8 @@ async def terminal(client, args, *, stdin=None, stdout=None, stderr=None):
             nonlocal show_bmc
             while True:
                 kind, value = await queue.get()
+                if kind == "input_error":
+                    raise value
                 if kind == "uart":
                     await write_uart(client, value)
                 elif kind == "command":
@@ -129,7 +131,12 @@ async def terminal(client, args, *, stdin=None, stdout=None, stderr=None):
 
         async def file_input():
             while not stop.is_set():
-                data = os.read(fd, 244)
+                try:
+                    data = os.read(fd, 244)
+                except OSError as error:
+                    # Preserve the ordering of bytes already accepted for transmission.
+                    await queue.put(("input_error", error))
+                    return
                 await queue.put(("uart", data) if data else ("eof", None))
                 if not data:
                     return
