@@ -313,7 +313,10 @@ cat file_bench_write_samples file_bench_read_samples
 文件块的完成时刻计算，包含 Linux 文件服务、SPI 和调度时间。开头的文件准备和
 最后的清理分别在计时区间外。Wi-Fi 端到端的文件测速另用下面的实板检查。
 
-可重复运行实板检查，省略 --keep 会清理本次样本：
+实板检查默认在 `/tmp` 下新建随机目录。使用 `--remote` 时须指定尚不存在的目录。
+检查成功、出错或按 Ctrl+C 中断时，工具都会逐项清理本次样本，再尝试删除目录。
+清理失败会列出未能确认删除的路径，并保留原始错误。连接恢复后可按提示核对残留。
+加 `--keep` 可保留样本供 USB 核验，中断时也保留。
 
 ```sh
 python3 epass_bmc/tools/check_wifi_files_board.py --url http://192.168.4.1 --direct 4 --sizes 0 17 65537 1048576
