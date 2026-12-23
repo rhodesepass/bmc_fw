@@ -13,6 +13,11 @@ import sys
 from wifi_files import Client, MKDIR, READ, REMOVE, RENAME, TRUNCATE, WRITE
 
 
+def require(condition, detail):
+    if not condition:
+        raise RuntimeError(detail)
+
+
 def check(client, remote, sizes):
     client.call(MKDIR, remote)
     results = []
@@ -23,35 +28,35 @@ def check(client, remote, sizes):
             local.write_bytes(data)
             target = remote + f'/中文-{size}.bin'
             start = time.monotonic()
-            assert client.put(local, target) == size
+            require(client.put(local, target) == size, '上传长度不匹配')
             uploaded = time.monotonic() - start
             print(f'{size} bytes upload: {size / 1024 / uploaded:.2f} KiB/s', file=sys.stderr, flush=True)
-            assert client.stat(target)['size'] == size
+            require(client.stat(target)['size'] == size, '远端文件大小不匹配')
             start = time.monotonic()
-            assert client.get(target, downloaded) == size
+            require(client.get(target, downloaded) == size, '下载长度不匹配')
             received = time.monotonic() - start
             print(f'{size} bytes download: {size / 1024 / received:.2f} KiB/s', file=sys.stderr, flush=True)
-            assert downloaded.read_bytes() == data
+            require(downloaded.read_bytes() == data, '下载内容不匹配')
             results.append(dict(path=target, bytes=size, sha256=hashlib.sha256(data).hexdigest(),
                                 upload_seconds=round(uploaded, 3), download_seconds=round(received, 3),
                                 upload_KiB_s=round(size / 1024 / uploaded, 2),
                                 download_KiB_s=round(size / 1024 / received, 2)))
-        assert set(client.list(remote)) == {f'中文-{size}.bin' for size in sizes}
+        require(set(client.list(remote)) == {f'中文-{size}.bin' for size in sizes}, '目录列表不匹配')
         target = remote + '/offset.bin'
         client.call(WRITE, target, offset=19, count=7, data=b'\0\xffhello')
         data, offset, count = client.call(READ, target, count=100)
-        assert (data, offset, count) == (b'\0' * 19 + b'\0\xffhello', 26, 26)
+        require((data, offset, count) == (b'\0' * 19 + b'\0\xffhello', 26, 26), '偏移读写不匹配')
         client.call(TRUNCATE, target, 3)
-        assert client.stat(target)['size'] == 3
+        require(client.stat(target)['size'] == 3, '截断长度不匹配')
         renamed = os.fsencode(remote + '/renamed.bin')
         client.call(RENAME, target, count=len(renamed), data=renamed)
         client.call(REMOVE, os.fsdecode(renamed))
         try:
             client.stat(target)
         except OSError as error:
-            assert error.errno == errno.ENOENT
+            require(error.errno == errno.ENOENT, '缺失文件错误码不匹配')
         else:
-            raise AssertionError('缺失文件没有返回 ENOENT')
+            raise RuntimeError('缺失文件没有返回 ENOENT')
         nested = remote + '/empty-directory'
         client.call(MKDIR, nested)
         client.call(REMOVE, nested)
