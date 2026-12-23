@@ -168,6 +168,24 @@ async def rescue_download(client, args):
     print_download_command(port)
 
 
+async def stop_notifications(client, targets, primary):
+    # A failure on one characteristic does not release the other subscriptions.
+    failure = None
+    for target in targets:
+        try:
+            if client.is_connected:
+                await client.stop_notify(target)
+        except (Exception, asyncio.CancelledError) as error:
+            if primary is None and failure is None:
+                failure = error
+            else:
+                first = primary if primary is not None else failure
+                if hasattr(first, "add_note"):
+                    first.add_note(f"BLE unsubscribe failed for {target}: {error}")
+    if failure is not None:
+        raise failure
+
+
 async def stream(client, kind, replay=True, duration=None, output=None):
     target = UART_TX if kind == "console" else LOG
     sink = open(output, "ab", buffering=0) if output else sys.stdout.buffer
@@ -201,8 +219,11 @@ async def stream(client, kind, replay=True, duration=None, output=None):
         stop.set()
 
     tasks = []
+    notified = []
+    primary = None
     try:
         await client.start_notify(target, receive)
+        notified.append(target)
         if replay:
             print(await command(client, "uart-replay" if kind == "console" else "log-replay"), file=sys.stderr)
         if kind == "console" and sys.stdin.isatty():
@@ -214,16 +235,20 @@ async def stream(client, kind, replay=True, duration=None, output=None):
         done, _ = await asyncio.wait(tasks, timeout=duration, return_when=asyncio.FIRST_COMPLETED)
         for task in done:
             task.result()
+    except BaseException as error:
+        primary = error
+        raise
     finally:
         if stdin_installed:
             loop.remove_reader(sys.stdin.fileno())
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
-        if client.is_connected:
-            await client.stop_notify(target)
-        if output:
-            sink.close()
+        try:
+            await stop_notifications(client, notified, primary)
+        finally:
+            if output:
+                sink.close()
 
 
 def _scanner_kwargs(scanner_cls):

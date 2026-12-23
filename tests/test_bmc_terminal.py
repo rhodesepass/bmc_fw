@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
-from bmc_ble import UART_RX, UART_TX, LOG, CONTROL, parse_args
+from bmc_ble import UART_RX, UART_TX, LOG, CONTROL, parse_args, stream
 from bmc_terminal import EscapeParser, terminal
 
 
@@ -127,6 +127,33 @@ class Tests(unittest.IsolatedAsyncioTestCase):
                                            stdout=io.BytesIO(), stderr=io.StringIO()), .5)
             self.assertEqual(client.writes, [(UART_RX, b"abc")])
             self.assertFalse(client.callbacks)
+
+    async def test_unsubscribe_failure_preserves_writer_error_and_stops_other_channel(self):
+        class Fault(Client):
+            async def stop_notify(self, uuid):
+                if uuid == UART_TX:
+                    raise RuntimeError("stop failed")
+                await super().stop_notify(uuid)
+
+        for failed in (False, True):
+            client = Fault()
+            client.fail = failed
+            with tempfile.TemporaryFile() as stdin:
+                stdin.write(b"x")
+                stdin.seek(0)
+                with self.assertRaisesRegex(RuntimeError, "write failed" if failed else "stop failed"):
+                    await terminal(client, args(), stdin=stdin, stdout=io.BytesIO(), stderr=io.StringIO())
+            self.assertEqual(set(client.callbacks), {UART_TX})
+
+    async def test_failed_unsubscribe_closes_log(self):
+        class Fault(Client):
+            async def stop_notify(self, uuid):
+                raise RuntimeError("stop failed")
+
+        output = io.BytesIO()
+        with patch("bmc_ble.open", return_value=output), self.assertRaisesRegex(RuntimeError, "stop failed"):
+            await stream(Fault(), "log", replay=False, duration=.001, output="test")
+        self.assertTrue(output.closed)
 
     async def test_non_tty_binary_no_escapes(self):
         client = Client()

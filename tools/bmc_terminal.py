@@ -10,7 +10,7 @@ import sys
 import termios
 import tty
 
-from bmc_ble import UART_TX, LOG, command, write_uart
+from bmc_ble import UART_TX, LOG, command, stop_notifications, write_uart
 
 HELP = "Ctrl-] 然后按 q 退出、? 帮助、s 状态、r 复位 APP、b 正常启动、f 进入 FEL、h 保持 APP 复位、l 切换 BMC 日志；连续 Ctrl-] 发送原字符。Ctrl-C/Ctrl-D 发送给 APP。"
 KEYS = {ord("s"): "status", ord("r"): "reset", ord("b"): "boot", ord("f"): "fel", ord("h"): "hold"}
@@ -141,6 +141,7 @@ async def terminal(client, args, *, stdin=None, stdout=None, stderr=None):
                 if not data:
                     return
 
+        primary = None
         try:
             for uuid, callback in ((UART_TX, receive_app), (LOG, receive_bmc)):
                 await client.start_notify(uuid, callback)
@@ -162,6 +163,9 @@ async def terminal(client, args, *, stdin=None, stdout=None, stderr=None):
             done, _ = await asyncio.wait(tasks[-3:], timeout=args.duration, return_when=asyncio.FIRST_COMPLETED)
             for task in done:
                 task.result()
+        except BaseException as error:
+            primary = error
+            raise
         finally:
             if installed:
                 loop.remove_reader(fd)
@@ -170,6 +174,4 @@ async def terminal(client, args, *, stdin=None, stdout=None, stderr=None):
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
-            for uuid in notified:
-                if client.is_connected:
-                    await client.stop_notify(uuid)
+            await stop_notifications(client, notified, primary)
