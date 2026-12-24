@@ -295,17 +295,19 @@ static size_t json_escape(const char *src, char *out, size_t cap)
     return used;
 }
 
-static void nvs_save_alias(const char *alias)
+static bool nvs_save_alias(const char *alias)
 {
 #ifdef ESP_PLATFORM
     nvs_handle_t h;
-    if (nvs_open("ble_cfg", NVS_READWRITE, &h) != ESP_OK) return;
-    if (*alias) nvs_set_str(h, "alias", alias);
-    else nvs_erase_key(h, "alias");
-    nvs_commit(h);
+    if (nvs_open("ble_cfg", NVS_READWRITE, &h) != ESP_OK) return false;
+    esp_err_t err = *alias ? nvs_set_str(h, "alias", alias) : nvs_erase_key(h, "alias");
+    if (!*alias && err == ESP_ERR_NVS_NOT_FOUND) err = ESP_OK;
+    if (err == ESP_OK) err = nvs_commit(h);
     nvs_close(h);
+    return err == ESP_OK;
 #else
     snprintf(mock_nvs_alias, sizeof(mock_nvs_alias), "%s", alias);
+    return true;
 #endif
 }
 
@@ -1354,9 +1356,14 @@ int ble_sec_command(bool from_ble, uint32_t active_conn_id, uint64_t now_ms,
             rc = -1;
             goto done;
         }
-        memcpy(dev_alias, val, len);
-        dev_alias[len] = 0;
-        nvs_save_alias(dev_alias);
+        char alias[sizeof(dev_alias)] = {0};
+        memcpy(alias, val, len);
+        if (!nvs_save_alias(alias)) {
+            snprintf(response, capacity, "name not saved");
+            rc = -1;
+            goto done;
+        }
+        memcpy(dev_alias, alias, sizeof(dev_alias));
         adv_dirty = true;
         char esc_name[BLE_SEC_ALIAS_MAX * 2 + 1];
         json_escape(dev_alias, esc_name, sizeof(esc_name));
