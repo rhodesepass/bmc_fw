@@ -120,9 +120,10 @@ void app_main(void)
         }
 #endif
         bat_gauge_snapshot_t s;
+        uint32_t generation = bmc_runtime_battery_generation();
         err = bat_gauge_update(&s, bmc_runtime_backlight_pwm(), bmc_runtime_sample_load());
         if (err != ESP_OK) s = (bat_gauge_snapshot_t){0};
-        bmc_runtime_battery(&s);
+        bmc_runtime_battery(&s, generation);
         if (err == ESP_OK && s.valid) {
             int irq = gpio_get_level(BMC_PIN_CHRG_IRQ);
             ESP_LOGI(TAG,

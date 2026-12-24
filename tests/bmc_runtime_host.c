@@ -206,7 +206,7 @@ static void test_protocol(void)
     assert(esp_rom_crc32_le(0, (const uint8_t *)"123456789", 9) == 0xcbf43926);
     bat_gauge_snapshot_t sample = {.valid = true, .vbat_mv = 3871, .vbat_filt_mv = 3871,
         .soc_pct = 67, .power = BAT_POWER_CHARGING, .time_to_full_s = 2159, .chg = {.power_good = true}};
-    bmc_runtime_battery(&sample);
+    bmc_runtime_battery(&sample, bmc_runtime_battery_generation());
     transact(1, 0);
     assert(response[4] == lifecycle.epoch && !response[5] && response[6] == 0);
     assert(response[7] == (2 | 4 | 16) && response[8] == 3871 && response[9] == 67);
@@ -214,13 +214,13 @@ static void test_protocol(void)
     assert(!strcmp((char *)&response[16], "runtime-host-v1"));
     assert(response[10] == (uint32_t)(fake_us / 1000000));
     sample.vbat_mv = 17;
-    bmc_runtime_battery(&sample);
+    bmc_runtime_battery(&sample, bmc_runtime_battery_generation());
     transact(1, 0);
     assert(!(response[7] & 2) && !response[8] && !response[9]);
     assert(response[12] == 0);
     assert(response[7] & 16);
     sample.vbat_mv = 3871;
-    bmc_runtime_battery(&sample);
+    bmc_runtime_battery(&sample, bmc_runtime_battery_generation());
     transact(3, lifecycle.epoch);
     assert(response[5] == 2 && !cuts && !lifecycle.shutdown_at);
     transact(2, lifecycle.epoch - 1);
@@ -284,17 +284,30 @@ static void test_load_and_runtime(void)
     bmc_files_set_stream_session(0);
     bat_gauge_snapshot_t sample = {.valid = true, .vbat_mv = 3656, .vbat_filt_mv = 3656,
         .soc_pct = 60, .estimated_ma = 340, .time_to_empty_s = 9586};
-    bmc_runtime_battery(&sample);
+    bmc_runtime_battery(&sample, bmc_runtime_battery_generation());
     transact(1, 256);
     assert(response[14] == 9587 && response[12] == 0);
     char status[492];
     bmc_runtime_status(status, sizeof(status));
     assert(strstr(status, "bat_tte_s=9586 bat_est_ma=340"));
-    advance(6000);
+    assert(response[15] == 5980);
+    advance(5959);
     transact(1, 256);
-    assert(!response[14]);
+    assert(response[14] == 9587 && response[15] == 1);
+    transact(1, 256);
+    assert(!response[14] && !response[15]);
+    uint32_t old = bmc_runtime_battery_generation();
+    bmc_runtime_battery(&sample, old);
+    bmc_runtime_reset();
+    bmc_runtime_battery(&sample, old); /* sample started before reset */
+    transact(1, 0);
+    assert(!(response[7] & 2) && !response[14] && !response[15]);
+    bmc_runtime_battery(&sample, bmc_runtime_battery_generation());
+    transact(1, 256);
+    assert(response[14] == 9587 && response[15] == 5980);
+    puts("battery TTL, reset and stale publisher rejected");
     sample.chg.power_good = true;
-    bmc_runtime_battery(&sample);
+    bmc_runtime_battery(&sample, bmc_runtime_battery_generation());
     transact(1, 256);
     assert(!response[14]);
 }
@@ -923,12 +936,12 @@ static void test_battery_status(void)
     assert(strstr(status, "bat_valid=0 bat_mv=0 bat_filt_mv=0 bat_soc=0 bat_age_ms=-1"));
     bat_gauge_snapshot_t sample = {.valid = true, .vbat_mv = 3871, .vbat_filt_mv = 3860, .soc_pct = 67};
     fake_us = 0;
-    bmc_runtime_battery(&sample);
+    bmc_runtime_battery(&sample, bmc_runtime_battery_generation());
     bmc_runtime_status(status, sizeof(status));
     assert(strstr(status, "bat_valid=1 bat_mv=3871 bat_filt_mv=3860 bat_soc=67 bat_age_ms=0"));
     assert(strstr(status, "bat_ttf_s=-1"));
     sample.power = BAT_POWER_FULL;
-    bmc_runtime_battery(&sample);
+    bmc_runtime_battery(&sample, bmc_runtime_battery_generation());
     bmc_runtime_status(status, sizeof(status));
     assert(strstr(status, "bat_ttf_s=0"));
     fake_us = 5999999;
@@ -944,7 +957,7 @@ static void test_battery_status(void)
         if (invalid == 1) bad.vbat_mv = 17;
         if (invalid == 2) bad.vbat_filt_mv = 4701;
         if (invalid == 3) bad.soc_pct = 101;
-        bmc_runtime_battery(&bad);
+        bmc_runtime_battery(&bad, bmc_runtime_battery_generation());
         bmc_runtime_status(status, sizeof(status));
         assert(strstr(status, "bat_valid=0 bat_mv=0 bat_filt_mv=0 bat_soc=0"));
     }
