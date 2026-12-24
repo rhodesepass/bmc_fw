@@ -59,7 +59,27 @@ int main(int argc, char **argv)
 {
     assert(argc == 2);
     for (size_t i = 0; i < sizeof(input); ++i) input[i] = (uint8_t)(i ^ (i >> 8));
-    if (!strcmp(argv[1], "pressure")) {
+    if (!strcmp(argv[1], "shrink-replay") || !strcmp(argv[1], "shrink-retry")) {
+        assert(expand_uart_history());
+        append(&uart_log, input, 8192);
+        fail_on = 1;
+        send_history(&uart_log, publish);
+        assert(attempts == 1 && !written && !uart_log.cursor && !uart_log.lost);
+        tune_uart_history(false, false, false);
+        assert(uart_log.first == 4096 && uart_log.cursor == 0);
+        if (!strcmp(argv[1], "shrink-replay")) {
+            replay(&uart_log);
+            assert(uart_log.lost == 4096 && uart_log.cursor == uart_log.first);
+            replay(&uart_log);
+        }
+        for (int i = 0; i < 8; ++i) send_history(&uart_log, publish);
+        assert(uart_log.lost == 4096 && written == 4096 && uart_log.cursor == uart_log.head);
+        assert(!memcmp(output, input + 4096, written));
+        replay(&uart_log);
+        for (int i = 0; i < 8; ++i) send_history(&uart_log, publish);
+        assert(uart_log.lost == 4096 && written == 8192 && uart_log.cursor == uart_log.head);
+        assert(!memcmp(output + 4096, input + 4096, 4096));
+    } else if (!strcmp(argv[1], "pressure")) {
         append(&history, input, 256);
         available = 16;
         send_history(&history, publish);

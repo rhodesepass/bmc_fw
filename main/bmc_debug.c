@@ -99,6 +99,7 @@ static int log_output(const char *format, va_list args)
 static void replay(struct history *h)
 {
     portENTER_CRITICAL(&lock);
+    if (h->cursor < h->first) h->lost += h->first - h->cursor;
     h->cursor = h->first;
     portEXIT_CRITICAL(&lock);
 }
