@@ -320,11 +320,13 @@ static void receive(uint64_t now)
         /* A BootROM IRQ invalidates the epoch before poll can reset it.
          * Commit READY and its RTC/PM effects together or reject it as stale. */
         portENTER_CRITICAL(&wire_lock);
-        result = boot_seen ? 1 : bmc_lifecycle_request(&lifecycle, op, request[4], now);
+        struct bmc_lifecycle next = lifecycle;
+        result = boot_seen ? 1 : bmc_lifecycle_request(&next, op, request[4], now);
+        if (!result && bmc_pm_boot(false) != ESP_OK) result = 2;
         if (!result) {
+            lifecycle = next;
             charge_deadline_ms = 0;
             bmc_recovery_mark_app_ready();
-            bmc_pm_boot(false);
         }
         portEXIT_CRITICAL(&wire_lock);
         if (!result) {

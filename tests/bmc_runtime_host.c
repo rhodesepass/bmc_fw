@@ -20,7 +20,13 @@ esp_err_t bmc_link_network_command(const char *cmd, char *response, size_t capac
     return ESP_OK;
 }
 static bool boot_performance;
-esp_err_t bmc_pm_boot(bool active) { boot_performance = active; return ESP_OK; }
+static bool fail_release;
+esp_err_t bmc_pm_boot(bool active)
+{
+    if (!active && fail_release) return 77;
+    boot_performance = active;
+    return ESP_OK;
+}
 static unsigned ready_marks, awake_notes;
 void bmc_recovery_mark_app_ready(void) { ready_marks++; }
 static unsigned hardware_baud = 115200;
@@ -241,6 +247,14 @@ static void test_protocol(void)
     advance(6001);
     transact(1, 0);
     assert(!(response[7] & 2) && !response[8] && !response[9]);
+    unsigned marks = ready_marks;
+    fail_release = true;
+    transact(2, lifecycle.epoch);
+    assert(response[5] == 2 && !lifecycle.armed && boot_performance && ready_marks == marks);
+    fail_release = false;
+    transact(2, lifecycle.epoch);
+    assert(!response[5] && lifecycle.armed && !boot_performance && ready_marks == marks + 1);
+    puts("READY rejected on PM failure, retry committed");
 }
 
 static void test_load_and_runtime(void)
