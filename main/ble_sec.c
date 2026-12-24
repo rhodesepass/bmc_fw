@@ -359,33 +359,44 @@ static void nvs_load_all(void)
 
 static void nvs_save_bond_slot(unsigned slot)
 {
-    if (slot >= BLE_SEC_MAX_BONDS) return;
+    if (slot >= BLE_SEC_MAX_BONDS || !bonds[slot].valid) return;
 #ifdef ESP_PLATFORM
     nvs_handle_t h;
     if (nvs_open("ble_bonds", NVS_READWRITE, &h) != ESP_OK) return;
     char key[4];
     snprintf(key, sizeof(key), "b%u", slot);
-    if (bonds[slot].valid) {
-        if (nvs_set_blob(h, key, &bonds[slot].rec, sizeof(ble_bond_record_t)) == ESP_OK) {
-            nvs_commit(h);
-            bonds[slot].nvs_lru_gen = bonds[slot].rec.lru_gen;
-        }
-    } else {
-        nvs_erase_key(h, key);
+    if (nvs_set_blob(h, key, &bonds[slot].rec, sizeof(ble_bond_record_t)) == ESP_OK) {
         nvs_commit(h);
-        bonds[slot].nvs_lru_gen = 0;
+        bonds[slot].nvs_lru_gen = bonds[slot].rec.lru_gen;
     }
     nvs_close(h);
 #else
-    mock_nvs_bond_present[slot] = bonds[slot].valid;
-    if (bonds[slot].valid) {
-        mock_nvs_bonds[slot] = bonds[slot].rec;
-        bonds[slot].nvs_lru_gen = bonds[slot].rec.lru_gen;
-    } else {
-        memset(&mock_nvs_bonds[slot], 0, sizeof(mock_nvs_bonds[slot]));
-        bonds[slot].nvs_lru_gen = 0;
-    }
+    mock_nvs_bond_present[slot] = true;
+    mock_nvs_bonds[slot] = bonds[slot].rec;
+    bonds[slot].nvs_lru_gen = bonds[slot].rec.lru_gen;
 #endif
+}
+
+/* Keep the live slot usable for a retry until its removal is confirmed. */
+static bool nvs_remove_bond_slot(unsigned slot)
+{
+    if (slot >= BLE_SEC_MAX_BONDS) return false;
+#ifdef ESP_PLATFORM
+    nvs_handle_t h;
+    if (nvs_open("ble_bonds", NVS_READWRITE, &h) != ESP_OK) return false;
+    char key[4];
+    snprintf(key, sizeof(key), "b%u", slot);
+    esp_err_t err = nvs_erase_key(h, key);
+    if (err == ESP_ERR_NVS_NOT_FOUND) err = ESP_OK;
+    if (err == ESP_OK) err = nvs_commit(h);
+    nvs_close(h);
+    if (err != ESP_OK) return false;
+#else
+    mock_nvs_bond_present[slot] = false;
+    ble_zeroize(&mock_nvs_bonds[slot], sizeof(mock_nvs_bonds[slot]));
+#endif
+    ble_zeroize(&bonds[slot], sizeof(bonds[slot]));
+    return true;
 }
 
 static void reset_handshake_locked(void)
@@ -1312,15 +1323,22 @@ int ble_sec_command(bool from_ble, uint32_t active_conn_id, uint64_t now_ms,
     } else if (!strncmp(cmd, "ble-unpair ", 11)) {
         const char *arg = cmd + 11;
         if (!strcmp(arg, "all")) {
+            unsigned remaining = 0;
             for (unsigned i = 0; i < BLE_SEC_MAX_BONDS; ++i) {
-                if (bonds[i].valid) {
-                    bonds[i].valid = false;
-                    ble_zeroize(&bonds[i].rec, sizeof(bonds[i].rec));
-                    nvs_save_bond_slot(i);
+                if (!bonds[i].valid) continue;
+                if (!nvs_remove_bond_slot(i)) {
+                    ++remaining;
+                    continue;
                 }
+                if (cur_authenticated && cur_bond_slot == (int)i && disconnect_after)
+                    *disconnect_after = true;
             }
-            if (cur_authenticated && disconnect_after) *disconnect_after = true;
-            snprintf(response, capacity, "{\"unpaired\":\"all\"}");
+            if (remaining) {
+                snprintf(response, capacity, "{\"remaining\":%u}", remaining);
+                rc = -1;
+            } else {
+                snprintf(response, capacity, "{\"unpaired\":\"all\"}");
+            }
         } else {
             uint8_t target[8];
             if (!parse_hex_8(arg, target)) {
@@ -1334,9 +1352,11 @@ int ble_sec_command(bool from_ble, uint32_t active_conn_id, uint64_t now_ms,
                 rc = -1;
                 goto done;
             }
-            bonds[slot].valid = false;
-            ble_zeroize(&bonds[slot].rec, sizeof(bonds[slot].rec));
-            nvs_save_bond_slot((unsigned)slot);
+            if (!nvs_remove_bond_slot((unsigned)slot)) {
+                snprintf(response, capacity, "bond not removed");
+                rc = -1;
+                goto done;
+            }
             if (cur_authenticated && cur_bond_slot == slot && disconnect_after)
                 *disconnect_after = true;
             snprintf(response, capacity, "{\"unpaired\":\"%s\"}", arg);

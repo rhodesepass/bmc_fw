@@ -293,6 +293,8 @@ https://epnext.iccmc.cc/pair#v=1&mode=ble&id=001122334455&ticket=AAECAwQFBgcICQo
 | `ble-name` | SPI / 已认证 BLE | 查询当前自定义名称 `alias` 与默认名 |
 | `ble-name-set <UTF-8>` | SPI / 已认证 BLE | 设置自定义名称（空参数清除），立即刷新广播与 Scan Response |
 
+单台解绑未能保存时，命令返回错误 `bond not removed`。批量解绑会继续尝试其他槽位，只有全部成功才返回 `{"unpaired":"all"}`。部分失败时返回错误和剩余数量，例如 `{"remaining":1}`。此时用 `ble-bonds` 核对保留的设备，再重试。若当前连接已成功解绑，即使其他槽位失败，仍会在回复后断开。
+
 ### 7.2 板端界面流程
 
 - 主程序新增 **「设置 → 蓝牙与设备」** 页面：展示当前设备名、已配对设备列表（支持单台解绑与全部清除）及「配对新设备」入口。

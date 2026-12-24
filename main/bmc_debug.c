@@ -328,7 +328,7 @@ static esp_err_t run_command(uint32_t ble_owner, const char *request, char *resp
         int rc = ble_sec_command(ble_owner != 0, ble_owner,
                                  (uint64_t)(esp_timer_get_time() / 1000),
                                  request, response, capacity, &disc);
-        if (rc == 0 && disc) {
+        if (disc) {
             portENTER_CRITICAL(&lock);
             disconnect_at_us = esp_timer_get_time() + 250000;
             portEXIT_CRITICAL(&lock);
