@@ -6,7 +6,7 @@
 #include "esp_err.h"
 
 typedef struct {
-    esp_err_t (*uart_write)(const uint8_t *data, size_t len);
+    esp_err_t (*uart_write)(uint32_t connection_id, const uint8_t *data, size_t len);
     esp_err_t (*command)(uint32_t connection_id, const char *request, char *response, size_t capacity);
 } ble_debug_callbacks_t;
 

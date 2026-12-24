@@ -229,10 +229,10 @@ static esp_err_t persist_mode(bool fel)
     return err;
 }
 
-static esp_err_t uart_input(const uint8_t *bytes, size_t len)
+static esp_err_t uart_input(uint32_t connection_id, const uint8_t *bytes, size_t len)
 {
     xSemaphoreTake(control_lock, portMAX_DELAY);
-    esp_err_t err = sleep_preparing ? ESP_ERR_INVALID_STATE :
+    esp_err_t err = sleep_preparing || connection_id != ble_debug_connection_id() ? ESP_ERR_INVALID_STATE :
         (uart_write_bytes(UART_NUM_0, bytes, len) == (int)len ? ESP_OK : ESP_FAIL);
     xSemaphoreGive(control_lock);
     return err;

@@ -768,7 +768,7 @@ static int access_file(uint16_t conn, uint16_t attr, struct ble_gatt_access_ctxt
     f->state = FILE_WORKING;
     file_worker_busy = true;
     portEXIT_CRITICAL(&state_lock);
-    debug_job_t job = {.file = f};
+    debug_job_t job = {.file = f, .connection_id = serial};
     if (xQueueSend(jobs, &job, 0) == pdTRUE) return 0;
     portENTER_CRITICAL(&state_lock);
     f->state = FILE_FAILED;
@@ -777,11 +777,15 @@ static int access_file(uint16_t conn, uint16_t attr, struct ble_gatt_access_ctxt
     return BLE_ATT_ERR_INSUFFICIENT_RES;
 }
 
-static void run_file_job(ble_file_t *f)
+static void run_file_job(ble_file_t *f, uint32_t owner)
 {
+    portENTER_CRITICAL(&state_lock);
+    bool current = connection != BLE_HS_CONN_HANDLE_NONE &&
+                   connection_serial == owner && file_session == f;
+    portEXIT_CRITICAL(&state_lock);
     uint8_t *reply;
     size_t size = 0;
-    esp_err_t rc = app_ota_pending() ? ESP_ERR_INVALID_STATE :
+    esp_err_t rc = !current || app_ota_pending() ? ESP_ERR_INVALID_STATE :
         bmc_files_acquire(f->data, f->total, &reply, &size);
     if (rc == ESP_OK) {
         if (size < 32 || size > sizeof(f->data) || memcmp(f->data, reply, 12)) rc = ESP_ERR_INVALID_RESPONSE;
@@ -978,9 +982,9 @@ static void worker_task(void *arg)
             xSemaphoreGive(auth_done);
             continue;
         }
-        if (job.file) { run_file_job(job.file); continue; }
+        if (job.file) { run_file_job(job.file, job.connection_id); continue; }
         if (!job.control) {
-            esp_err_t rc = callbacks.uart_write(job.data, job.len);
+            esp_err_t rc = callbacks.uart_write(job.connection_id, job.data, job.len);
             if (rc != ESP_OK) {
                 portENTER_CRITICAL(&state_lock);
                 ++dropped;
