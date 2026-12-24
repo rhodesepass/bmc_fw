@@ -334,6 +334,36 @@ static void test_partial_ack(void)
     assert(strstr(reply, "\"seq\":1") && strstr(reply, "\"seq\":2"));
 }
 
+static void test_pop_item_capacity(void)
+{
+    uint8_t frame[BMC_PASS_MAX_FRAME];
+    char reply[1024], expected[1024], encoded[641];
+    bmc_pass_rec_t rec = {
+        .seq = UINT32_MAX, .last_seen_ts = UINT32_MAX, .last_mono_s = UINT32_MAX,
+        .meet_count = UINT16_MAX, .best_rssi = INT8_MIN, .rx_flags = BMC_PASS_FLAG_AWAKE,
+    };
+    for (size_t size = sizeof(frame) - 2; size <= sizeof(frame); ++size) {
+        rec.frame_len = make_card(42, 0, size - 12, 17, frame);
+        assert(base64_encode(frame, size, encoded, sizeof(encoded)));
+        for (unsigned first = 0; first <= 1; ++first) {
+            int len = snprintf(expected, sizeof(expected),
+                               "[%s{\"seq\":4294967295,\"ts\":4294967295,\"count\":65535,"
+                               "\"span_m\":65535,\"rssi\":-128,\"awake\":1,\"b64\":\"%s\"}]}",
+                               first ? "" : ",", encoded);
+            assert(len > 0 && (size_t)len + 1 < sizeof(reply));
+            memset(reply, '#', sizeof(reply));
+            reply[0] = '[';
+            size_t pos = 1;
+            assert(!append_json_item(reply, len, &pos, first, &rec, frame));
+            assert(pos == 1 && reply[1] == '#' && reply[len] == '#');
+            assert(append_json_item(reply, len + 1, &pos, first, &rec, frame));
+            assert(pos + 2 == (size_t)len);
+            memcpy(reply + pos, "]}", 3);
+            assert(!strcmp(reply, expected) && reply[len + 1] == '#');
+        }
+    }
+}
+
 static void test_pop_gap(void)
 {
     char reply[2048];
@@ -689,6 +719,7 @@ int main(void)
     test_ring_rotation();
     test_ack_read_errors();
     test_partial_ack();
+    test_pop_item_capacity();
     test_pop_gap();
     test_card_owner();
     test_clear_retry();

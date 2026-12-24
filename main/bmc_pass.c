@@ -1404,22 +1404,28 @@ static esp_err_t ack_records_locked(uint32_t ack_seq)
 static bool append_json_item(char *buf, size_t cap, size_t *pos, bool first,
                              const bmc_pass_rec_t *rec, const uint8_t *frame)
 {
-    char b64[648];
-    if (!base64_encode(frame, rec->frame_len, b64, sizeof(b64))) return false;
+    /* The SPI command task has a 4 KiB stack. Encode the frame in the reply
+     * instead of keeping both a base64 copy and a complete JSON item here. */
+    if (rec->frame_len > BMC_PASS_MAX_FRAME) return false;
     uint32_t span_s = rec->last_mono_s >= rec->first_mono_s ? (rec->last_mono_s - rec->first_mono_s) : 0;
     unsigned span_m = (unsigned)((span_s / 60u) > 65535u ? 65535u : (span_s / 60u));
-    char item[800];
-    int n = snprintf(item, sizeof(item),
-                     "%s{\"seq\":%lu,\"ts\":%lu,\"count\":%u,\"span_m\":%u,\"rssi\":%d,\"awake\":%u,\"b64\":\"%s\"}",
+    char prefix[128];
+    int n = snprintf(prefix, sizeof(prefix),
+                     "%s{\"seq\":%lu,\"ts\":%lu,\"count\":%u,\"span_m\":%u,\"rssi\":%d,\"awake\":%u,\"b64\":\"",
                      first ? "" : ",",
                      (unsigned long)rec->seq, (unsigned long)rec->last_seen_ts,
                      (unsigned)rec->meet_count, span_m, (int)rec->best_rssi,
-                     (rec->rx_flags & BMC_PASS_FLAG_AWAKE) ? 1u : 0u, b64);
-    if (n <= 0 || (size_t)n >= sizeof(item)) return false;
-    /* Reserve 3 bytes for closing "]}\0". */
-    if (*pos + (size_t)n + 3u > cap) return false;
-    memcpy(buf + *pos, item, (size_t)n);
-    *pos += (size_t)n;
+                     (rec->rx_flags & BMC_PASS_FLAG_AWAKE) ? 1u : 0u);
+    if (n <= 0 || (size_t)n >= sizeof(prefix)) return false;
+    /* Leave room for the item suffix and the caller's closing array and NUL.
+     * A full reply must not advance the delivered sequence past this item. */
+    size_t encoded = ((rec->frame_len + 2u) / 3u) * 4u;
+    if (*pos > cap || cap - *pos < (size_t)n + encoded + 5u) return false;
+    char *item = buf + *pos;
+    if (!base64_encode(frame, rec->frame_len, item + n, encoded + 1u)) return false;
+    memcpy(item, prefix, (size_t)n);
+    memcpy(item + n + encoded, "\"}", 2);
+    *pos += (size_t)n + encoded + 2u;
     return true;
 }
 
