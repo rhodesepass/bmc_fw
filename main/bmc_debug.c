@@ -453,8 +453,18 @@ static esp_err_t run_command(uint32_t ble_owner, const char *request, char *resp
             held = true;
             app_ota_normal_boot();
             err = bmc_runtime_power_on();
-            if (err == ESP_OK)
+            if (err == ESP_OK) {
                 err = fel ? spl_nand_enter_fel() : spl_nand_boot(false);
+#ifdef EPASS_DISPLAY_RESCUE
+                if (!fel && err != ESP_OK) {
+                    /* BootImage may have already paused SPI with RESET asserted. */
+                    esp_err_t rescue = bmc_debug_enter_rescue("boot_failed");
+                    snprintf(response, capacity, "%s: %s; rescue: %s", request,
+                             esp_err_to_name(err), esp_err_to_name(rescue));
+                    return err;
+                }
+#endif
+            }
             spi_error = err;
             if (err == ESP_OK) {
                 held = false;

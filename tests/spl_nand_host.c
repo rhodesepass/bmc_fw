@@ -452,6 +452,29 @@ static void logo_pages(unsigned base_size)
     CheckChargeBoot(stock, combined, asset, &info);
 }
 
+static bool held, rescue_mode, fel_default;
+static esp_err_t spi_error;
+static int64_t normal_boot_started_ms;
+static esp_err_t persist_mode(bool fel) { fel_default = fel; return ESP_OK; }
+void app_ota_normal_boot(void) {}
+esp_err_t bmc_runtime_power_on(void) { return ESP_OK; }
+static esp_err_t bmc_debug_enter_rescue(const char *reason)
+{
+    assert(held && !strcmp(reason, "boot_failed"));
+    spi_error = spl_nand_boot_recovery_info(reason, 1, "-", NULL, false);
+    if (!spi_error) { held = false; rescue_mode = true; }
+    return spi_error;
+}
+static esp_err_t manual(const char *request)
+{
+    char response[96];
+    size_t capacity = sizeof(response);
+    esp_err_t err = ESP_OK;
+#define esp_err_to_name(x) ((x) ? "error" : "ok")
+#include "manual_boot.h"
+    return err;
+}
+
 int main(int argc, char **argv)
 {
     memset(flash_data, 0xff, sizeof(flash_data));
@@ -494,6 +517,18 @@ int main(int argc, char **argv)
         CheckHead(0, head);
         assert(!bootinfo_ready);
         puts("NVS unavailable: verified rescue defaults, reason and eGON checksum");
+        return 0;
+    }
+    if (argc > 1 && !strcmp(argv[1], "manual-failure")) {
+        memcpy(flash_data + SLOT_SIZE, flash_data, SLOT_SIZE);
+        assert(spl_nand_start() == ESP_OK);
+        put_le32(flash_data + 16, 123);
+        assert(manual("boot") == ESP_ERR_INVALID_SIZE);
+        assert(rescue_mode && !held && reset_level && active && reset_releases == 2);
+        put_le32(flash_data + 16, image_size);
+        assert(manual("reset") == ESP_OK);
+        assert(!rescue_mode && !held && reset_level && active && reset_releases == 3);
+        puts("manual SPL fault: rescue armed automatically, original error preserved, reset recovered");
         return 0;
     }
     if (argc > 1 && !strcmp(argv[1], "initial-reset")) {
