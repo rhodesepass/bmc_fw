@@ -78,6 +78,7 @@ typedef struct {
     uint16_t own_len;
     uint16_t arena_used;
     uint8_t  pending_clear;  /* former padding, retained across deep sleep */
+    uint8_t  scan_pending;   /* keep an incomplete flash index invalid across wakeups */
     uint32_t arena_records;
     uint32_t flash_records;
     uint32_t pocket_elapsed_ms;
@@ -120,7 +121,7 @@ static uint64_t stage_owner;
 
 static const esp_partition_t *storage_part;
 static uint32_t storage_total_pages;
-static bool rollback_pending, scan_pending;
+static bool rollback_pending;
 /* A reboot requires a fresh read before any destructive acknowledgement. */
 static uint32_t delivered_seq;
 
@@ -434,12 +435,14 @@ static bool replace_page_locked(uint32_t slot, uint32_t seq, const bmc_pass_flas
 static void recover_flash_ring_on_cold_boot(void)
 {
     open_storage_partition();
+    /* A lookup failure after wakeup cannot invalidate a pending rescan. */
+    if (!storage_part || !storage_total_pages) return;
     rtc_state.flash_head_seq = 0;
     rtc_state.flash_tail_seq = 0;
     rtc_state.flash_head_slot = 0;
     rtc_state.flash_records = 0;
-    scan_pending = storage_part && storage_total_pages;
-    if (!scan_pending || !restore_undo_locked()) return;
+    rtc_state.scan_pending = 1;
+    if (!restore_undo_locked()) return;
 
     bmc_pass_flash_page_t *page = malloc(sizeof(*page));
     if (!page) return;
@@ -454,7 +457,15 @@ static void recover_flash_ring_on_cold_boot(void)
             free(page);
             return;
         }
-        if (!page_valid(page)) continue;
+        if (page->magic != BMC_PASS_PAGE_MAGIC) continue;
+        /* A failed CRC does not make an occupied slot free. Retry a transient
+         * read once, then defer the entire index until a complete scan succeeds. */
+        if (!page_valid(page) &&
+            (esp_partition_read(storage_part, slot * BMC_PASS_PAGE_SIZE, page, sizeof(*page)) != ESP_OK ||
+             !page_valid(page))) {
+            free(page);
+            return;
+        }
         if (page->page_seq < min_seq) {
             min_seq = page->page_seq;
             min_slot = slot;
@@ -472,7 +483,7 @@ static void recover_flash_ring_on_cold_boot(void)
     }
     free(page);
 
-    scan_pending = false;
+    rtc_state.scan_pending = 0;
     if (max_seq > 0 && min_seq <= max_seq && (max_seq - min_seq + 1u) <= storage_total_pages) {
         rtc_state.flash_head_seq = min_seq;
         rtc_state.flash_tail_seq = max_seq + 1u;
@@ -485,11 +496,11 @@ static void recover_flash_ring_on_cold_boot(void)
 
 static bool storage_ready_locked(void)
 {
-    if (scan_pending) {
+    if (rtc_state.scan_pending) {
         recover_flash_ring_on_cold_boot();
         rtc_seal();
     }
-    return !scan_pending && restore_undo_locked();
+    return !rtc_state.scan_pending && restore_undo_locked();
 }
 
 static void load_nvs_config(void)
@@ -588,9 +599,11 @@ static esp_err_t finish_clear_locked(void)
 {
     if (!rtc_state.pending_clear) return ESP_OK;
     if (rtc_state.pending_clear > CLEAR_ALL) return ESP_ERR_INVALID_STATE;
-    if (!storage_ready_locked()) return ESP_FAIL;
+    /* Explicit clear visits all SPP1 headers, even when a corrupt payload
+     * prevents indexing. Resolve any durable undo before erasing its page. */
+    if (!restore_undo_locked()) return ESP_FAIL;
     open_storage_partition();
-    if (!storage_part && rtc_state.flash_records) return ESP_FAIL;
+    if (!storage_part && (rtc_state.flash_records || rtc_state.scan_pending)) return ESP_FAIL;
     for (uint32_t slot = 0; slot < storage_total_pages; ++slot) {
         size_t base = slot * BMC_PASS_PAGE_SIZE;
         uint32_t magic;
@@ -605,6 +618,7 @@ static esp_err_t finish_clear_locked(void)
         if (err != ESP_OK) return err;
     }
     delivered_seq = 0;
+    rtc_state.scan_pending = 0;
     rtc_state.flash_head_seq = rtc_state.flash_tail_seq = 0;
     rtc_state.flash_head_slot = 0;
     rtc_state.flash_records = 0;
@@ -641,6 +655,7 @@ void bmc_pass_init(bool fast_wake)
     stage_high_water = stage_expected = 0;
     rollback_pending = !fast_wake;
     if (rtc_valid()) {
+        if (rtc_state.scan_pending) rollback_pending = true;
         sync_unread_atomic();
         if (!fast_wake) open_storage_partition();
     } else {

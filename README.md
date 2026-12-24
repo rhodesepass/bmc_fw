@@ -29,6 +29,9 @@ D1s 处于 FEL 维护状态时，BMC 识别 UART3 上由 STX 和 ETX 包围的�
 - **BLE GATT**：默认广播名 `EPASS-<末4位HEX>`（支持通过 `ble-name-set` 配置最多 32 字节 UTF-8 自定义名并存于 NVS `"ble_cfg"`），主广播携带公司 ID `0xE9A5` 的 4 字节状态/尾号载荷，服务 UUID
   `6e400001-b5a3-f393-e0a9-e50e24dcca9e`。同一 UUID 模板的 `000a` 为应用层认证特征（ECDH P-256 + HKDF-SHA256 + HMAC-SHA256，支持扫码 `MODE_QR`、6 位比对码 `MODE_NC`、统一齿轮救援按键确认 `MODE_RESCUE` 与前向保密 `RESUME`，NVS 维护 8 槽 LRU 绑定表，不依赖系统 BLE SMP）；认证后 `0002/0003`（UART 写入/通知）、`0004`（控制）、`0005`（日志）、`0006/0007`（OTA 上传/状态）、`0008/0009`（文件与菜单设置）全通道执行 AES-128-GCM AEAD 加密，未认证返回 ATT `0x80`，校验失败返回 `0x81`。协议细则见 [docs/ble-pairing.md](docs/ble-pairing.md)。
 - **BLE 擦身通信（纯离线）**：NimBLE 实例 0 保持 Legacy 可连接管理广播（`0xE9A5` 子类型 `0x01`），实例 1 使用独立随机地址发送不可连接 BLE 5.0 扩展广播（`0xE9A5` 子类型 `0x02`/续片 `0x82`，次级信道 `2M PHY`，最多 480 字节两包封顶，外层明文 8 字节匿名去重 ID + 内层自适应裸 DEFLATE 压缩的 `32×32` 四色 RGB565 图标、16 汉字昵称与 51 汉字签名）并配合被动扫描（`passive=1`）。开机态按 L1（常态高频）/ L2（手机 GATT 已连接降频）/ L3（Wi-Fi、副屏投屏、OTA 或配对窗口期间自动挂起）三级退避；`auto` 模式下关机后保持 `APP_CORE_DIS`/`MAINSYS_DIS` 断电，按 `25..31s` 随机抖动定时唤醒执行 ~260 ms 收发脉冲，收到的压缩帧优先存入 6 KiB `RTC_NOINIT_ATTR` 变长环（30 分钟同人冷却累加计数，满额溢写至 `storage` 分区 4 KiB 裸页），满 24 小时或电量低于 15%（无 VBUS）自动退回纯 Deep-sleep。SPI `reply[13]` 回报未读条数（内核 `ble_pass_unread`）。
+  冷启动扫描擦身记录时，已识别的记录页校验失败会立即重读一次。若仍失败，
+  暂停接收新记录、导出和确认，直到重新扫描成功。请先重试读取，避免丢失未读记录。
+  仅在确定要丢弃全部记录时使用 `ble-pass-clear`，它也会清除校验失败的记录页。
 - **Wi-Fi HTTP**：经已认证 BLE 控制通道配置 STA/AP 后，使用会话 Bearer token 访问
   `/v1/control`、`/v1/channels/ota`、`/v1/status`；
   `/v1/bmc/firmware` 用于查询或上传 ESP 应用。ESP 重启后需重新配网获取 token。

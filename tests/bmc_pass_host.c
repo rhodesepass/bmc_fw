@@ -50,6 +50,8 @@ static unsigned nvs_write_commits;
 static uint8_t undo_blob[4100];
 static size_t undo_size;
 static char flash_fault;
+static unsigned bad_page_reads;
+static bool nvs_unavailable, storage_unavailable;
 static bool fail_io(char op)
 {
     if (flash_fault != op) return false;
@@ -60,6 +62,7 @@ static bool fail_io(char op)
 static esp_err_t nvs_open(const char *ns, int mode, nvs_handle_t *out)
 {
     assert(!strcmp(ns, "ble_pass"));
+    if (nvs_unavailable) return ESP_FAIL;
     *out = mode;
     return ESP_OK;
 }
@@ -166,13 +169,17 @@ static esp_partition_t fake_part = {.size = FAKE_STORAGE_SIZE};
 static const esp_partition_t *esp_partition_find_first(int type, int subtype, const char *label)
 {
     (void)type; (void)subtype;
-    return !strcmp(label, "storage") ? &fake_part : NULL;
+    return !storage_unavailable && !strcmp(label, "storage") ? &fake_part : NULL;
 }
 static esp_err_t esp_partition_read(const esp_partition_t *p, size_t off, void *dst, size_t len)
 {
     assert(p == &fake_part && off + len <= FAKE_STORAGE_SIZE);
     if (fail_io('R')) return ESP_FAIL;
     memcpy(dst, fake_flash + off, len);
+    if (bad_page_reads && off == 0 && len == 4096) {
+        ((uint8_t *)dst)[12] ^= 1;
+        --bad_page_reads;
+    }
     return ESP_OK;
 }
 static esp_err_t esp_partition_write(const esp_partition_t *p, size_t off, const void *src, size_t len)
@@ -283,6 +290,60 @@ static void two_on_flash(void)
     assert(strstr(reply, "\"seq\":1") && strstr(reply, "\"seq\":2"));
 }
 
+static void test_cold_scan_gap(void)
+{
+    char reply[1024];
+    uint8_t original[4096];
+    two_on_flash();
+    memcpy(original, fake_flash, sizeof(original));
+    bad_page_reads = 1;
+    pass_cold_boot();
+    assert(!bad_page_reads);
+    assert(bmc_pass_command("ble-pass-pop 0", reply, sizeof(reply)) == ESP_OK);
+    assert(strstr(reply, "\"seq\":1") && strstr(reply, "\"seq\":2"));
+    assert(bmc_pass_unread_count() == 2 && rtc_state.next_seq == 3);
+
+    /* Keep failing through a retained-RTC restart. Neither new input nor
+     * a cumulative ACK may advance past the unverified first page. */
+    assert(add_peer(3, 180) && spill_arena_to_flash_locked());
+    bad_page_reads = 20;
+    pass_cold_boot();
+    assert(!add_peer(4, 180));
+    pass_initialized = false;
+    bmc_pass_init(false);
+    assert(bmc_pass_command("ble-pass-pop 0", reply, sizeof(reply)) != ESP_OK);
+    assert(bmc_pass_command("ble-pass-pop 3", reply, sizeof(reply)) != ESP_OK);
+    assert(!add_peer(4, 180) && !memcmp(original, fake_flash, sizeof(original)));
+    bad_page_reads = 0;
+    /* The first wake may predate NVS, and a failed partition lookup must
+     * not turn a known, incomplete index into an empty queue. */
+    pass_initialized = false;
+    storage_part = NULL;
+    storage_total_pages = 0;
+    nvs_unavailable = true;
+    bmc_pass_init(true);
+    assert(!add_peer(4, 180) && rtc_state.scan_pending && rtc_valid());
+    nvs_unavailable = false;
+    storage_part = NULL;
+    storage_total_pages = 0;
+    storage_unavailable = true;
+    assert(!add_peer(4, 180) && rtc_state.scan_pending && rtc_valid());
+    storage_unavailable = false;
+    assert(bmc_pass_command("ble-pass-pop 0", reply, sizeof(reply)) == ESP_OK);
+    assert(bmc_pass_unread_count() == 3 && rtc_state.next_seq == 4);
+    assert(strstr(reply, "\"seq\":1") && strstr(reply, "\"seq\":2"));
+    assert(add_peer(4, 180) && spill_arena_to_flash_locked());
+    assert(!memcmp(original, fake_flash, sizeof(original)));
+
+    /* An explicit clear can still remove a permanently damaged SPP1 page. */
+    fake_flash[12] ^= 1;
+    pass_cold_boot();
+    assert(bmc_pass_command("ble-pass-pop 0", reply, sizeof(reply)) != ESP_OK);
+    assert(bmc_pass_command("ble-pass-clear", reply, sizeof(reply)) == ESP_OK);
+    pass_cold_boot();
+    assert(!bmc_pass_unread_count() && add_peer(5, 180));
+}
+
 static void test_ack_read_errors(void)
 {
     char reply[1024];
@@ -332,6 +393,20 @@ static void test_partial_ack(void)
     assert(bmc_pass_command("ble-pass-pop 0", reply, sizeof(reply)) == ESP_OK);
     assert(!undo_size && bmc_pass_unread_count() == 2);
     assert(strstr(reply, "\"seq\":1") && strstr(reply, "\"seq\":2"));
+
+    /* Explicit clear must not leave an undo that resurrects the old page. */
+    assert(save_nvs_blob("page_undo", &undo, sizeof(undo)) == ESP_OK);
+    memset(fake_flash, 0xff, sizeof(undo.page));
+    flash_fault = 'W';
+    pass_cold_boot();
+    assert(undo_size && rtc_state.scan_pending);
+    flash_fault = 'W';
+    assert(bmc_pass_command("ble-pass-clear", reply, sizeof(reply)) != ESP_OK);
+    assert(undo_size && pending_clear && !flash_fault);
+    pass_cold_boot();
+    assert(!undo_size && !pending_clear && !rtc_state.scan_pending);
+    pass_cold_boot();
+    assert(!bmc_pass_unread_count());
 }
 
 static void test_pop_item_capacity(void)
@@ -717,6 +792,7 @@ int main(void)
     assert(fresh && bmc_pass_unread_count() == 1);
 
     test_ring_rotation();
+    test_cold_scan_gap();
     test_ack_read_errors();
     test_partial_ack();
     test_pop_item_capacity();
