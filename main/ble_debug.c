@@ -61,7 +61,9 @@ void ble_store_config_init(void);
 static enum { ADV_AUTO, ADV_FAST, ADV_SLOW, ADV_OFF } adv_policy;
 #define AP_FAST_ADV_MS 30000
 static bool adv_pending, adv_synced, adv_updating, wifi_ap_active;
-static bool adv_payload_dirty;
+static bool adv_payload_dirty, sync_retry;
+static bool stop_started;
+static TickType_t sync_failed_at;
 static bool ap_fast_window;
 static TickType_t ap_fast_since;
 static uint16_t applied_adv_min, applied_adv_max;
@@ -242,8 +244,21 @@ static void resume_advertising(bool reconnect)
     if (start) finish_advertising_update(!start_advertising(slow));
 }
 
+static bool poll_sync(void)
+{
+    TickType_t now = xTaskGetTickCount();
+    portENTER_CRITICAL(&state_lock);
+    bool ready = adv_synced;
+    bool retry = sync_retry && !stop_started && now - sync_failed_at >= pdMS_TO_TICKS(250);
+    if (retry) sync_retry = false;
+    portEXIT_CRITICAL(&state_lock);
+    if (retry) ble_hs_sched_reset(BLE_HS_EUNKNOWN);
+    return ready;
+}
+
 void ble_debug_poll_advertising(bool ap)
 {
+    (void)poll_sync();
     static TickType_t previous_attempt;
     TickType_t now = xTaskGetTickCount();
     bool sec_dirty = ble_sec_take_adv_dirty();
@@ -995,17 +1010,25 @@ static void worker_task(void *arg)
 
 static void on_sync(void)
 {
-    if (ble_hs_util_ensure_addr(0) || ble_hs_id_infer_auto(0, &own_addr_type)) return;
+    if (ble_hs_util_ensure_addr(0) || ble_hs_id_infer_auto(0, &own_addr_type)) goto failed;
     /* Keep the system's HID bond on the public address. Management must never reuse its GATT cache. */
     uint8_t addr[32];
-    if (!ble_crypto_sha256(device_bt_mac, sizeof(device_bt_mac), addr)) return;
+    if (!ble_crypto_sha256(device_bt_mac, sizeof(device_bt_mac), addr)) goto failed;
     addr[5] |= 0xc0;
-    if (ble_hs_id_set_rnd(addr) || ble_gatts_find_svc(&hid_uuid.u, &hid_service)) return;
+    if (ble_hs_id_set_rnd(addr) || ble_gatts_find_svc(&hid_uuid.u, &hid_service)) goto failed;
     portENTER_CRITICAL(&state_lock);
     cast.phase = HIDDEN;
+    sync_retry = false;
     adv_synced = true;
     portEXIT_CRITICAL(&state_lock);
     resume_advertising(false);
+    return;
+failed:
+    portENTER_CRITICAL(&state_lock);
+    adv_synced = false;
+    sync_retry = true;
+    sync_failed_at = xTaskGetTickCount();
+    portEXIT_CRITICAL(&state_lock);
 }
 
 static void on_reset(int reason)
@@ -1094,6 +1117,13 @@ esp_err_t ble_debug_init(const ble_debug_callbacks_t *cb)
         goto fail;
     }
     nimble_port_freertos_init(host_task);
+    /* Keep the boot counter armed until the asynchronous address and GATT
+     * setup succeeds. The caller restarts on timeout, reclaiming both tasks. */
+    TickType_t started = xTaskGetTickCount();
+    while (!poll_sync()) {
+        if (xTaskGetTickCount() - started >= pdMS_TO_TICKS(2000)) return ESP_ERR_TIMEOUT;
+        vTaskDelay(1);
+    }
     return ESP_OK;
 fail:
     vQueueDelete(jobs);
@@ -1103,7 +1133,6 @@ fail:
     return rc;
 }
 
-static bool stop_started;
 static esp_err_t stop_result = ESP_ERR_NOT_FINISHED;
 
 static void stop_task(void *arg)

@@ -5,6 +5,8 @@
 #include <string.h>
 
 #define ESP_OK 0
+static unsigned sync_resets;
+#define ble_hs_sched_reset(reason) ((void)++sync_resets)
 #define ESP_ERR_INVALID_ARG 1
 #define ESP_FAIL 2
 #define ESP_ERR_NOT_FINISHED 3
@@ -317,6 +319,18 @@ static void test_cast(void)
 
 int main(void)
 {
+    sync_retry = true;
+    sync_failed_at = ticks;
+    ticks += pdMS_TO_TICKS(250) - 1;
+    assert(!poll_sync() && !sync_resets);
+    ++ticks;
+    assert(!poll_sync() && sync_resets == 1 && !sync_retry);
+    assert(!poll_sync() && sync_resets == 1);
+    stop_started = sync_retry = true;
+    assert(!poll_sync() && sync_resets == 1);
+    stop_started = sync_retry = false;
+    ticks = 0;
+
     stop_task(NULL);
     assert(stop_result == ESP_OK && stop_steps == 3);
     stop_steps = 0;
