@@ -533,6 +533,9 @@ static esp_err_t files_batch_http(httpd_req_t *req, uint32_t epoch)
     if (req->content_len < 36 || req->content_len > 16u * (file_burst_size + 2) + 2)
         return error_reply(req, "400 Bad Request", "{\"error\":\"batch_size\"}");
     uint8_t table[34], header[32], scratch[FILE_HTTP_INLINE_LIST];
+    /* A short upload can jump directly to done with the previous SPI job
+     * still writing its reply. Keep it alive until burst_pipe_close joins. */
+    uint8_t write_reply[32];
     size_t remaining = req->content_len;
     if (!receive_body(req, table, 2, &remaining, epoch, "recv")) return ESP_FAIL;
     unsigned frames = table[0] | (unsigned)table[1] << 8;
@@ -606,7 +609,6 @@ static esp_err_t files_batch_http(httpd_req_t *req, uint32_t epoch)
         second_window = burst_pipe_open(&pipe, epoch, window_bytes);
     }
     if (second_window && writing) {
-        uint8_t write_reply[32];
         unsigned prev_idx = 0, prev_op = 0;
         size_t prev_req_len = 0, prev_rem = 0;
         for (unsigned i = 0; i < frames; ++i) {

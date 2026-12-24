@@ -411,6 +411,8 @@ static void test_recv_timeouts(char *auth)
     assert(!strcmp(file_failure.stage,"recv") && file_failure.code==HTTPD_SOCK_ERR_TIMEOUT &&
            file_failure.socket_errno==EAGAIN && file_failure.remaining==r.content_len-r.offset);
 
+    assert(!second_reserved && pipe_allocations == pipe_frees);
+    puts("second-window interruption: previous reply completed before freeing both buffers");
     for(size_t i=0;i<2048;++i) body[i]=(uint8_t)i;
     r=request("/v1/benchmark",auth,body,2048); r.chunk_limit=128;
     stall_index=0; stalls[0].offset=128; stalls[0].timeouts=3; stalls[1].offset=512; stalls[1].timeouts=3;
