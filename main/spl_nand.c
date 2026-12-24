@@ -276,18 +276,18 @@ static esp_err_t load_frames(bool recovery)
         }
     } else {
         recovery_bootinfo_ready = false;
-        if (image_length >= BOOTINFO_OFFSET + BOOTINFO_SIZE &&
-            !memcmp(data + BOOTINFO_OFFSET - 8, "BI01", 4) &&
-            get_le32(data + BOOTINFO_OFFSET - 4) == BOOTINFO_SIZE) {
-            if (!bootinfo_ready) (void)bootinfo_init();
-            if (recovery_bootinfo_text[0] == 0 && bootinfo_text[0])
-                memcpy(recovery_bootinfo_text, bootinfo_text, BOOTINFO_SIZE);
-            uint32_t sum = 0;
-            for (size_t i = 0; i < BOOTINFO_SIZE; ++i)
-                sum += (uint32_t)(uint8_t)recovery_bootinfo_text[i] << (8 * (i % 4));
-            recovery_checksum = get_le32(data + 12) + sum;
-            recovery_bootinfo_ready = true;
+        if (image_length < BOOTINFO_OFFSET + BOOTINFO_SIZE ||
+            memcmp(data + BOOTINFO_OFFSET - 8, "BI01", 4) ||
+            get_le32(data + BOOTINFO_OFFSET - 4) != BOOTINFO_SIZE ||
+            !recovery_bootinfo_text[0]) {
+            err = ESP_ERR_INVALID_SIZE;
+            goto done;
         }
+        uint32_t sum = 0;
+        for (size_t i = 0; i < BOOTINFO_SIZE; ++i)
+            sum += (uint32_t)(uint8_t)recovery_bootinfo_text[i] << (8 * (i % 4));
+        recovery_checksum = get_le32(data + 12) + sum;
+        recovery_bootinfo_ready = true;
     }
     recovery_image = recovery;
     for (unsigned i = 0; i < 3 && i * PAGE_SIZE < image_length; ++i) {
@@ -736,21 +736,21 @@ esp_err_t spl_nand_boot_recovery_info(const char *reason, unsigned boot_attempts
                                       const char *ble_id, const char *ble_default_name,
                                       bool ble_has_alias)
 {
-    if (!bootinfo_ready) (void)bootinfo_init();
+    /* Never copy a partially constructed normal snapshot into rescue. */
+    const char *base = bootinfo_text;
+    if (!bootinfo_ready && bootinfo_init() != ESP_OK) {
+        ESP_LOGW(TAG, "using default rescue board information");
+        base = "platform=" EPASS_PLATFORM "\nmodel=" EPASS_DEFAULT_MODEL "\nbmc_chip=esp32c3\n";
+    }
     memset(recovery_bootinfo_text, 0, sizeof(recovery_bootinfo_text));
-    const char *nul = memchr(bootinfo_text, 0, sizeof(recovery_bootinfo_text) - 1);
-    size_t base_len = nul ? (size_t)(nul - bootinfo_text) : sizeof(recovery_bootinfo_text) - 1;
-    if (base_len) memcpy(recovery_bootinfo_text, bootinfo_text, base_len);
-    size_t used = base_len;
-    if (used && recovery_bootinfo_text[used - 1] != '\n' && used + 1 < sizeof(recovery_bootinfo_text))
-        recovery_bootinfo_text[used++] = '\n';
-    (void)snprintf(recovery_bootinfo_text + used, sizeof(recovery_bootinfo_text) - used,
+    int n = snprintf(recovery_bootinfo_text, sizeof(recovery_bootinfo_text), "%s"
                    "rescue_reason=%s\nboot_attempts=%u\nble_id=%s\nble_default_name=%s\nble_has_alias=%d\n",
-                   reason && *reason ? reason : "manual",
+                   base, reason && *reason ? reason : "manual",
                    boot_attempts,
                    ble_id && *ble_id ? ble_id : "-",
                    ble_default_name && *ble_default_name ? ble_default_name : "EPASS-BMC",
                    ble_has_alias ? 1 : 0);
+    if (n < 0 || (size_t)n >= sizeof(recovery_bootinfo_text)) return ESP_ERR_INVALID_SIZE;
     return BootImage(BOOT_RECOVERY);
 }
 

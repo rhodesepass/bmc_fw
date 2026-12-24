@@ -41,7 +41,7 @@ class SplNandHostTests(unittest.TestCase):
         subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
                         "-DCONFIG_BMC_FAST_SPI_SLAVE=1", "-I", str(root), "-I", str(TESTS),
                         str(TESTS / "spl_nand_host.c"), "-o", str(binary)], check=True)
-        for mode in ([], ["52-pages"], ["bad-checksum"], ["bad-size"], ["runtime-wide"], ["trace"], ["logo"], ["initial-reset"]):
+        for mode in ([], ["52-pages"], ["bad-checksum"], ["bad-size"], ["runtime-wide"], ["trace"], ["logo"], ["initial-reset"], ["rescue-nvs"]):
             subprocess.run([str(binary), *mode], check=True)
         if image := os.getenv("EPASS_SRGNBOOT_IMAGE"):
             subprocess.run([binary, "logo", image], check=True)

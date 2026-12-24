@@ -482,6 +482,20 @@ int main(int argc, char **argv)
         return 0;
     }
 
+    if (argc > 1 && !strcmp(argv[1], "rescue-nvs")) {
+        memcpy(flash_data + SLOT_SIZE, flash_data, SLOT_SIZE);
+        nvs_open_error = ESP_FAIL;
+        assert(spl_nand_prepare() == ESP_OK && image_error == ESP_FAIL);
+        assert(spl_nand_boot_recovery_info("ota_pending", 1, "-", NULL, false) == ESP_OK);
+        assert(strstr(recovery_bootinfo_text, "platform=" EPASS_PLATFORM "\nmodel=" EPASS_DEFAULT_MODEL "\n"));
+        assert(strstr(recovery_bootinfo_text, "rescue_reason=ota_pending\n"));
+        uint8_t head[PAGE_SIZE];
+        ExpectedHead(head, flash_data + SLOT_SIZE, recovery_bootinfo_text);
+        CheckHead(0, head);
+        assert(!bootinfo_ready);
+        puts("NVS unavailable: verified rescue defaults, reason and eGON checksum");
+        return 0;
+    }
     if (argc > 1 && !strcmp(argv[1], "initial-reset")) {
         assert(spl_nand_prepare() == ESP_OK);
         clock_us += 30000;

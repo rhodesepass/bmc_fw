@@ -14,10 +14,12 @@ static char saved[2];
 static char saved_model[64];
 static char saved_extra[161];
 static unsigned nvs_opens;
+static esp_err_t nvs_open_error;
 static esp_err_t nvs_open(const char *name, int mode, nvs_handle_t *handle)
 {
     assert(!strcmp(name, "bootinfo") && (mode == NVS_READONLY || mode == NVS_READWRITE));
     ++nvs_opens;
+    if (nvs_open_error) return nvs_open_error;
     *handle = 1;
     return ESP_OK;
 }
