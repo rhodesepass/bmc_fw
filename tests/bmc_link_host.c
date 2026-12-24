@@ -191,7 +191,14 @@ esp_err_t bmc_ota_http(httpd_req_t *req, uint32_t epoch, uint8_t buffer[4096])
 }
 
 bool bmc_mainsys_enabled(void) { return power_enabled; }
-esp_err_t bmc_wifi_stop(void) { bmc_link_invalidate(); return ESP_OK; }
+static unsigned stop_calls;
+static bool fail_stop;
+esp_err_t bmc_wifi_stop(void)
+{
+    bmc_link_invalidate();
+    ++stop_calls;
+    return fail_stop ? ESP_FAIL : ESP_OK;
+}
 esp_err_t bmc_wifi_apply(esp_err_t (*apply)(void *),void *arg)
 {
     assert(!power_lock_held);
@@ -651,9 +658,24 @@ static void test_owned_hotspot(void)
     bmc_link_poll_owner(8);
     assert(active && generation==epoch && !strcmp(token,first_token));
     bmc_link_poll_owner(0);
-    clock_ticks+=pdMS_TO_TICKS(20001);
+    clock_ticks += pdMS_TO_TICKS(19999);
+    unsigned before = stop_calls;
+    fail_stop = true;
     bmc_link_poll_owner(9);
-    assert(!active);
+    assert(active && stop_calls == before);
+    clock_ticks += pdMS_TO_TICKS(1);
+    bmc_link_poll_owner(9);
+    assert(!active && retry_stop && stop_calls == before + 1 && last_error == ESP_FAIL);
+    fail_stop = false;
+    bmc_link_poll_owner(9);
+    assert(stop_calls == before + 1);
+    clock_ticks += pdMS_TO_TICKS(60000);
+    bmc_link_poll_owner(9);
+    assert(!active && !retry_stop && stop_calls == before + 2);
+    clock_ticks += pdMS_TO_TICKS(60000);
+    bmc_link_poll_owner(9);
+    assert(stop_calls == before + 2);
+    puts("lost AP owner: failed driver stop retried exactly once after recovery");
     assert(bmc_link_ble_command(9,"wifi-ap-owned",response,sizeof(response))==ESP_OK);
     assert(!strcmp(first_password,ap_password) && !strcmp(ssid,"ePass-0223456789ab") &&
            strcmp(first_token,token) && ap_key_commits==1);

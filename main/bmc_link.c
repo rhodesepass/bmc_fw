@@ -84,6 +84,9 @@ static uint32_t generation = 1;
 static uint32_t ap_owner, ap_owner_epoch;
 static bool owner_missing, local_owner;
 static TickType_t owner_missing_since;
+/* Protected by commands. A failed driver stop outlives the invalidated lease. */
+static bool retry_stop;
+static TickType_t stop_attempt;
 static bmc_pairing_t pairing;
 static char pair_identity[BMC_PAIR_ID_MAX + 1];
 static bmc_link_channel_fn assets;
@@ -1800,6 +1803,13 @@ static esp_err_t stop_link(void)
 {
     bmc_link_invalidate();
     esp_err_t err = initialized ? bmc_wifi_stop() : ESP_OK;
+    retry_stop = err != ESP_OK;
+    stop_attempt = xTaskGetTickCount();
+    if (retry_stop) {
+        portENTER_CRITICAL(&state_lock);
+        last_error = err;
+        portEXIT_CRITICAL(&state_lock);
+    }
 #ifdef ESP_PLATFORM
     esp_coex_preference_set(ESP_COEX_PREFER_BALANCE);
 #endif
@@ -1821,11 +1831,12 @@ void bmc_link_poll_owner(uint32_t connected)
     uint32_t epoch = generation;
     bool expired = owner_missing && now - owner_missing_since >= pdMS_TO_TICKS(20000);
     portEXIT_CRITICAL(&state_lock);
-    if (!expired || !commands || xSemaphoreTake(commands, 0) != pdTRUE) return;
+    if (!commands || xSemaphoreTake(commands, 0) != pdTRUE) return;
+    bool retry = retry_stop && xTaskGetTickCount() - stop_attempt >= pdMS_TO_TICKS(1000);
     /* A user or a new BLE owner may have replaced the AP while this task was acquiring commands. */
     portENTER_CRITICAL(&state_lock);
-    bool stop = owner_missing && active && ap_mode && ap_owner == candidate &&
-                ap_owner_epoch == epoch && generation == epoch;
+    bool stop = (retry && !active) || (expired && owner_missing && active && ap_mode &&
+                ap_owner == candidate && ap_owner_epoch == epoch && generation == epoch);
     portEXIT_CRITICAL(&state_lock);
     if (stop) {
         esp_err_t err = stop_link();
@@ -1937,7 +1948,11 @@ esp_err_t bmc_link_ble_command(uint32_t owner, const char *cmd, char *response, 
     } else { err = ESP_ERR_INVALID_ARG; goto done; }
     if (!bmc_mainsys_enabled()) { err = ESP_ERR_INVALID_STATE; goto done; }
     err = bmc_link_init();
-    if (err == ESP_OK) err = bmc_wifi_stop();
+    if (err == ESP_OK) {
+        err = bmc_wifi_stop();
+        retry_stop = err != ESP_OK;
+        stop_attempt = xTaskGetTickCount();
+    }
     if (err == ESP_OK) {
         random_hex(args.session_token, 16);
         err = bmc_wifi_apply(start_link, &args);
