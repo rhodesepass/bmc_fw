@@ -1,6 +1,7 @@
 #include <stdbool.h>
 #include <string.h>
 #include "bmc_files.h"
+#include "bmc_link.h"
 #include "esp_attr.h"
 #include "esp_memory_utils.h"
 #include "sdkconfig.h"
@@ -32,7 +33,7 @@ static size_t pending_length, response_length;
 static uint32_t serial;
 static bool busy, completed, cancelled;
 static SemaphoreHandle_t changed;
-static uint32_t file_epoch;
+static uint32_t file_epoch, owner_link;
 static bool file_allowed;
 static uint32_t stream_session;
 #define BURST_CHUNKS ((BMC_FILES_BURST_SIZE + BMC_FILES_BURST_CHUNK - 1) / BMC_FILES_BURST_CHUNK)
@@ -106,14 +107,23 @@ esp_err_t bmc_files_init(void)
     return changed ? ESP_OK : ESP_ERR_NO_MEM;
 }
 
-void bmc_files_cancel(void)
+void bmc_files_cancel_link(uint32_t link)
 {
     portENTER_CRITICAL(&lock);
+    if (link && (!busy || owner_link != link)) {
+        portEXIT_CRITICAL(&lock);
+        return;
+    }
     pending_length = 0;
     burst.acknowledged = 0;
     cancelled = true;
     portEXIT_CRITICAL(&lock);
     if (changed) xSemaphoreGive(changed);
+}
+
+void bmc_files_cancel(void)
+{
+    bmc_files_cancel_link(0);
 }
 
 size_t bmc_files_poll(uint8_t *data)
@@ -308,9 +318,13 @@ bool IRAM_ATTR bmc_files_spi_done(const uint8_t *data, size_t bits, const uint8_
     return true;
 }
 
-static bool begin_file(void)
+static bool begin_file(uint32_t link)
 {
     if (busy || !file_allowed || !changed) return false;
+    /* Link events drop state_lock before cancellation. Revalidate while
+     * holding the file lock so invalidation cannot miss this publication. */
+    if (link && !bmc_link_session_valid(link)) return false;
+    owner_link = link;
     busy = true;
     completed = cancelled = false;
     if (!++serial) ++serial;
@@ -320,12 +334,12 @@ static bool begin_file(void)
 
 static esp_err_t wait_file(uint8_t **leased_reply, size_t *size, int64_t deadline);
 
-esp_err_t bmc_files_acquire(const uint8_t *data, size_t length, uint8_t **reply, size_t *size)
+esp_err_t bmc_files_link_acquire(uint32_t link, const uint8_t *data, size_t length, uint8_t **reply, size_t *size)
 {
     if (!data || !reply || !size || !length || length > BMC_FILES_SIZE)
         return ESP_ERR_INVALID_ARG;
     portENTER_CRITICAL(&lock);
-    if (!begin_file()) { portEXIT_CRITICAL(&lock); return ESP_ERR_INVALID_STATE; }
+    if (!begin_file(link)) { portEXIT_CRITICAL(&lock); return ESP_ERR_INVALID_STATE; }
     /* Cancellation can leave the previous frame on the DMA shifter until the next CS. */
     pending_frame = spare_frame();
     /* A control transaction may clock the entire DMA buffer after a short file request. */
@@ -354,7 +368,7 @@ static bool valid_cpu_buffer(const uint8_t *data, size_t length)
         esp_ptr_internal(last) && esp_ptr_byte_accessible(last);
 }
 
-esp_err_t bmc_files_burst(const uint8_t *request, size_t length, uint8_t *reply, size_t *capacity)
+esp_err_t bmc_files_link_burst(uint32_t link, const uint8_t *request, size_t length, uint8_t *reply, size_t *capacity)
 {
     if (!request || !reply || !capacity || !*capacity || !length || length > BMC_FILES_BURST_SIZE)
         return ESP_ERR_INVALID_ARG;
@@ -367,7 +381,7 @@ esp_err_t bmc_files_burst(const uint8_t *request, size_t length, uint8_t *reply,
         (src <= dst ? dst - src < length : src - dst < limit)) return ESP_ERR_INVALID_ARG;
     int64_t deadline = esp_timer_get_time() + 10000000;
     portENTER_CRITICAL(&lock);
-    if (!begin_file()) { portEXIT_CRITICAL(&lock); return ESP_ERR_INVALID_STATE; }
+    if (!begin_file(link)) { portEXIT_CRITICAL(&lock); return ESP_ERR_INVALID_STATE; }
     burst.length = length;
     uint32_t epoch = file_epoch, id = serial;
     portEXIT_CRITICAL(&lock);
@@ -447,15 +461,30 @@ void bmc_files_release(void)
     portEXIT_CRITICAL(&lock);
 }
 
-esp_err_t bmc_files_call(const uint8_t *data, size_t length, uint8_t *reply, size_t *capacity)
+esp_err_t bmc_files_link_call(uint32_t link, const uint8_t *data, size_t length, uint8_t *reply, size_t *capacity)
 {
     if (!reply || !capacity) return ESP_ERR_INVALID_ARG;
     uint8_t *view;
     size_t size;
-    esp_err_t err = bmc_files_acquire(data, length, &view, &size);
+    esp_err_t err = bmc_files_link_acquire(link, data, length, &view, &size);
     if (err != ESP_OK) return err;
     if (size > *capacity) err = ESP_ERR_INVALID_SIZE;
     else { memcpy(reply, view, size); *capacity = size; }
     bmc_files_release();
     return err;
+}
+
+esp_err_t bmc_files_call(const uint8_t *data, size_t length, uint8_t *reply, size_t *capacity)
+{
+    return bmc_files_link_call(0, data, length, reply, capacity);
+}
+
+esp_err_t bmc_files_burst(const uint8_t *request, size_t length, uint8_t *reply, size_t *capacity)
+{
+    return bmc_files_link_burst(0, request, length, reply, capacity);
+}
+
+esp_err_t bmc_files_acquire(const uint8_t *data, size_t length, uint8_t **reply, size_t *size)
+{
+    return bmc_files_link_acquire(0, data, length, reply, size);
 }

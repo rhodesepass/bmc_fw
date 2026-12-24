@@ -1278,12 +1278,30 @@ static void full_file_worker(void)
     assert(completed);
 }
 
+static uint32_t wifi_generation = 1;
+bool bmc_link_session_valid(uint32_t link) { return link == wifi_generation; }
+static void cancel_wifi_file(void)
+{
+    delay_hook = NULL;
+    uint8_t data[BMC_FILES_WIRE_SIZE];
+    bmc_files_cancel_link(2);
+    assert(bmc_files_poll(data) == 8);
+    bmc_files_cancel_link(wifi_generation++);
+    assert(!bmc_files_poll(data));
+}
+
 static void test_file_channel(void)
 {
     fresh();
     bmc_runtime_set_control(runtime_control);
     transact(2, lifecycle.epoch);
     uint8_t reply[16]; size_t capacity = sizeof(reply);
+    delay_hook = cancel_wifi_file;
+    assert(bmc_files_link_call(1, (const uint8_t *)"read", 4, reply, &capacity) == ESP_ERR_INVALID_STATE);
+    assert(!busy && !pending_length && wifi_generation == 2);
+    assert(bmc_files_link_call(1, (const uint8_t *)"read", 4, reply, &capacity) == ESP_ERR_INVALID_STATE);
+    assert(!busy && !pending_length);
+    puts("stale Wi-Fi request cancelled before delivery, delayed submit rejected");
     delay_hook = file_worker;
     assert(bmc_files_call((const uint8_t *)"read", 4, reply, &capacity) == ESP_OK);
     assert(capacity == 4 && !memcmp(reply, "done", 4));

@@ -107,12 +107,14 @@ static size_t fake_stream_rx_len;
 static unsigned fake_stream_polls, fake_stream_ack_after;
 static uint32_t fake_stream_ack_val;
 static uint8_t leased_storage[BMC_FILES_HEADROOM + BMC_FILES_SIZE + BMC_FILES_TAILROOM];
-void bmc_files_cancel(void) {}
+static uint32_t cancelled_link;
+void bmc_files_cancel_link(uint32_t link) { assert(link); cancelled_link = link; }
 bool app_ota_pending(void) { return false; }
 void bmc_files_set_stream_session(uint32_t session) { fake_stream_session = session; }
 uint32_t bmc_files_stream_session(void) { return fake_stream_session; }
-esp_err_t bmc_files_call(const uint8_t *data, size_t length, uint8_t *reply, size_t *capacity)
+esp_err_t bmc_files_link_call(uint32_t link, const uint8_t *data, size_t length, uint8_t *reply, size_t *capacity)
 {
+    if (!bmc_link_session_valid(link)) return ESP_ERR_INVALID_STATE;
     ++files_calls;
     if (files_error || files_calls == files_fail_at) return ESP_FAIL;
     size_t copy_length = length;
@@ -125,16 +127,18 @@ esp_err_t bmc_files_call(const uint8_t *data, size_t length, uint8_t *reply, siz
     *capacity = length;
     return ESP_OK;
 }
-esp_err_t bmc_files_acquire(const uint8_t *data,size_t length,uint8_t **reply,size_t *size)
+esp_err_t bmc_files_link_acquire(uint32_t link, const uint8_t *data,size_t length,uint8_t **reply,size_t *size)
 {
+    if (!bmc_link_session_valid(link)) return ESP_ERR_INVALID_STATE;
     assert(!reply_leased);
     *reply=leased_storage+BMC_FILES_HEADROOM;*size=BMC_FILES_SIZE;
-    esp_err_t err=bmc_files_call(data,length,*reply,size);
+    esp_err_t err=bmc_files_link_call(link, data,length,*reply,size);
     if(err==ESP_OK)reply_leased=true;
     return err;
 }
-esp_err_t bmc_files_burst(const uint8_t *data, size_t length, uint8_t *reply, size_t *capacity)
+esp_err_t bmc_files_link_burst(uint32_t link, const uint8_t *data, size_t length, uint8_t *reply, size_t *capacity)
 {
+    if (!bmc_link_session_valid(link)) return ESP_ERR_INVALID_STATE;
     ++burst_calls;
     assert(length >= 32 && length <= BMC_FILES_BURST_SIZE && data != reply);
     if (stm_le32(data) == BMC_STM_MAGIC) {
@@ -1019,8 +1023,16 @@ int main(int argc, char **argv)
     event(NULL,IP_EVENT,IP_EVENT_STA_GOT_IP,&got);assert(!ready);
     got.ip_info.ip.addr=1;
     event(NULL,IP_EVENT,IP_EVENT_STA_GOT_IP,&got);assert(ready);
+    uint32_t old_epoch = generation;
+    event(NULL,IP_EVENT,IP_EVENT_STA_GOT_IP,&got);
+    assert(generation == old_epoch);
+    publish_address("192.168.1.42", false);
+    assert(cancelled_link == old_epoch && generation != old_epoch);
+    old_epoch = generation;
     wifi_event_sta_disconnected_t lost={.reason=200,.rssi=-75};
     event(NULL,WIFI_EVENT,WIFI_EVENT_STA_DISCONNECTED,&lost);assert(!ready);
+    assert(cancelled_link == old_epoch && generation != old_epoch);
+    puts("address change and disconnect cancelled the originating link");
     status_json(response,sizeof(response));
     assert(strstr(response,"\"disconnect_reason\":200") && strstr(response,"\"sta_phase\":\"online\""));
     bmc_link_invalidate();event(NULL,IP_EVENT,IP_EVENT_STA_GOT_IP,&got);assert(!ready);
