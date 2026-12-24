@@ -23,9 +23,20 @@ struct http_request {
 
 static portMUX_TYPE lock = portMUX_INITIALIZER_UNLOCKED;
 static struct http_request *job;
+/* Leave room for one replacement without an unbounded stack/body backlog. */
+static unsigned draining;
+
+static bool request_cancelled(struct http_request *request)
+{
+    portENTER_CRITICAL(&lock);
+    bool cancelled = request->abandoned;
+    portEXIT_CRITICAL(&lock);
+    return cancelled || !bmc_link_session_valid(request->epoch);
+}
 
 static int get_response(struct http_request *request)
 {
+    if (request_cancelled(request)) return ECANCELED;
     const esp_http_client_config_t config = {
         .url = request->url,
         .method = HTTP_METHOD_GET,
@@ -38,6 +49,7 @@ static int get_response(struct http_request *request)
     int error = EIO;
     int64_t deadline = esp_timer_get_time() + TIMEOUT_MS * 1000;
     if (esp_http_client_open(client, 0) != ESP_OK) goto done;
+    if (request_cancelled(request)) { error = ECANCELED; goto done; }
     int64_t headers = esp_http_client_fetch_headers(client);
     if (headers < 0) {
         if (headers == -ESP_ERR_HTTP_EAGAIN) error = ETIMEDOUT;
@@ -45,7 +57,7 @@ static int get_response(struct http_request *request)
     }
     request->status = esp_http_client_get_status_code(client);
     while (request->length < sizeof(request->body)) {
-        if (!bmc_link_session_valid(request->epoch)) { error = ENETDOWN; goto done; }
+        if (request_cancelled(request)) { error = ECANCELED; goto done; }
         if (esp_timer_get_time() >= deadline) { error = ETIMEDOUT; goto done; }
         int n = esp_http_client_read(client, (char *)request->body + request->length,
                                      sizeof(request->body) - request->length);
@@ -74,7 +86,7 @@ static void request_task(void *opaque)
     portENTER_CRITICAL(&lock);
     request->pending = false;
     bool abandoned = request->abandoned;
-    if (abandoned) job = NULL;
+    if (abandoned) --draining;
     portEXIT_CRITICAL(&lock);
     if (abandoned) free(request);
     vTaskDelete(NULL);
@@ -88,7 +100,7 @@ static int start_request(const char *url, bool connected, uint32_t epoch)
         strpbrk(url, " \t\r\n")) return EINVAL;
     portENTER_CRITICAL(&lock);
     struct http_request *previous = job;
-    bool busy = previous && previous->pending;
+    bool busy = (previous && previous->pending) || draining >= 2;
     if (!busy) job = NULL;
     portEXIT_CRITICAL(&lock);
     if (busy) return EBUSY;
@@ -114,11 +126,11 @@ static void release_request(void)
 {
     portENTER_CRITICAL(&lock);
     struct http_request *request = job;
+    job = NULL;
     if (request && request->pending) {
         request->abandoned = true;
-        request = NULL;
-    } else {
-        job = NULL;
+        ++draining;
+        request = NULL; /* The detached task owns this allocation now. */
     }
     portEXIT_CRITICAL(&lock);
     free(request);
