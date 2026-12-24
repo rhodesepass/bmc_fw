@@ -89,6 +89,8 @@ if(NOT EXISTS "${EPASS_SRGNBOOT_IMAGE}")
 endif()
 get_filename_component(images "${EPASS_SRGNBOOT_IMAGE}" DIRECTORY)
 target_add_binary_data(${COMPONENT_LIB} "${images}/ch32-touch.bin" BINARY RENAME_TO fr4)
+# Keep the BootInfo version aligned with the SDK's embedded assembly.
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${EPASS_SRGNBOOT_IMAGE}")
 file(SHA256 "${EPASS_SRGNBOOT_IMAGE}" srgn_digest)
 string(SUBSTRING "${srgn_digest}" 0 16 srgn_version)
 target_compile_definitions(${COMPONENT_LIB} PRIVATE EPASS_TOUCH_PAYLOAD=1 EPASS_SRGN_VERSION="${srgn_version}")

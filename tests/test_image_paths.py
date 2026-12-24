@@ -1,3 +1,4 @@
+from hashlib import sha256
 from pathlib import Path
 import shutil
 import subprocess
@@ -99,3 +100,12 @@ class ImagePathsTests(unittest.TestCase):
         self.rescue.unlink()
         build = self.configure("packages")
         self.assertEqual((build / "sources").read_text(), expected)
+
+    def test_incremental_image_version(self):
+        build = self.configure("packages")
+        for data in (b"first", b"other", b"first"):
+            self.normal.write_bytes(data)
+            subprocess.run(["cmake", "--build", build, "--parallel", "4"],
+                           check=True, capture_output=True, timeout=15)
+            digest = sha256(data).hexdigest()[:16]
+            self.assertIn(digest, (build / "version").read_text())

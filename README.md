@@ -242,7 +242,7 @@ uv run --project tools python tools/bmc_ota.py --address <BLE地址> bmc build/e
 应用内嵌 srgnboot 和齿轮救援首级，随 ESP 应用的 A/B 槽一起切换。独立
 构建默认读取 `../../buildroot-next/output/images/srgnboot.bin`，可用
 `-DEPASS_SRGNBOOT_IMAGE=/path/to/srgnboot.bin` 指定正常首级。同目录还须提供
-`ch32-touch.bin`。
+`ch32-touch.bin`。替换普通首级后增量构建会重新计算 BootInfo 版本摘要。
 显式指定的救援镜像优先于源码，显式指定的源码优先于默认预构建镜像。
 
 ### 可替换的启动 Logo
