@@ -272,6 +272,7 @@ static esp_err_t submit_under_power(void *opaque)
 #define FILE_HTTP_WINDOW(size) (BMC_FILES_HEADROOM + (size) + BMC_FILES_TAILROOM)
 #define FILE_HTTP_INLINE_LIST 1024u
 #define FILE_HTTP_STALL_TICKS pdMS_TO_TICKS(20000)
+#define FILE_HTTP_BATCH_TICKS pdMS_TO_TICKS(45000)
 static uint8_t *file_window;
 static size_t file_burst_size;
 static struct file_failure {
@@ -343,7 +344,8 @@ static esp_err_t file_send(httpd_req_t *req, const uint8_t *data, size_t size)
     return err;
 }
 
-static esp_err_t files_send_window(httpd_req_t *req, uint32_t epoch, uint8_t *body, size_t length,
+static esp_err_t files_send_window(httpd_req_t *req, uint32_t epoch, TickType_t batch_start,
+                                   uint8_t *body, size_t length,
                                    bool first, bool last)
 {
     char header[FILE_HTTP_HEAD];
@@ -367,6 +369,10 @@ static esp_err_t files_send_window(httpd_req_t *req, uint32_t epoch, uint8_t *bo
         size_t remaining = total - sent;
         if (!bmc_link_session_valid(epoch)) {
             file_failed("session", ESP_ERR_INVALID_STATE, 0, remaining);
+            return ESP_FAIL;
+        }
+        if (xTaskGetTickCount() - batch_start >= FILE_HTTP_BATCH_TICKS) {
+            file_failed("send", HTTPD_SOCK_ERR_TIMEOUT, ETIMEDOUT, remaining);
             return ESP_FAIL;
         }
         int n = httpd_send(req, (const char *)packet + sent, remaining);
@@ -536,6 +542,7 @@ static esp_err_t files_batch_http(httpd_req_t *req, uint32_t epoch)
     /* A short upload can jump directly to done with the previous SPI job
      * still writing its reply. Keep it alive until burst_pipe_close joins. */
     uint8_t write_reply[32];
+    TickType_t batch_start = xTaskGetTickCount();
     size_t remaining = req->content_len;
     if (!receive_body(req, table, 2, &remaining, epoch, "recv")) return ESP_FAIL;
     unsigned frames = table[0] | (unsigned)table[1] << 8;
@@ -644,7 +651,7 @@ static esp_err_t files_batch_http(httpd_req_t *req, uint32_t epoch)
                                err, write_reply, reply_len, output, &used, &failed);
         }
         httpd_resp_set_type(req, "application/octet-stream");
-        result = files_send_window(req, epoch, output, used, true, true);
+        result = files_send_window(req, epoch, xTaskGetTickCount(), output, used, true, true);
         goto done;
     }
     if (second_window && streaming) {
@@ -665,7 +672,7 @@ static esp_err_t files_batch_http(httpd_req_t *req, uint32_t epoch)
                          i, (int)err, (unsigned)req_len, (unsigned)length);
                 file_call_failed(epoch, op, operation, err, remaining);
                 uint8_t unknown[FILE_HTTP_HEAD + 2 + 7] = {0};
-                result = files_send_window(req, epoch, unknown + FILE_HTTP_HEAD, 2, !header_sent, true);
+                result = files_send_window(req, epoch, batch_start, unknown + FILE_HTTP_HEAD, 2, !header_sent, true);
                 goto done;
             }
             bool error = view[12] || view[13] || view[14] || view[15];
@@ -687,7 +694,7 @@ static esp_err_t files_batch_http(httpd_req_t *req, uint32_t epoch)
             }
             view[-2] = length;
             view[-1] = length >> 8;
-            result = files_send_window(req, epoch, view - 2, length + 2, !header_sent,
+            result = files_send_window(req, epoch, batch_start, view - 2, length + 2, !header_sent,
                                        error || i + 1 == frames);
             if (result != ESP_OK || error) goto done;
             header_sent = true;
@@ -727,12 +734,12 @@ static esp_err_t files_batch_http(httpd_req_t *req, uint32_t epoch)
                 file_call_failed(epoch, op, operation, err, remaining);
                 if (err == ESP_OK && !burst) bmc_files_release();
                 uint8_t unknown[FILE_HTTP_HEAD + 2 + 7] = {0};
-                result = files_send_window(req, epoch, unknown + FILE_HTTP_HEAD, 2, !header_sent, true);
+                result = files_send_window(req, epoch, batch_start, unknown + FILE_HTTP_HEAD, 2, !header_sent, true);
                 goto done;
             }
             view[-2] = length; view[-1] = length >> 8;
             bool error = view[12] || view[13] || view[14] || view[15];
-            result = files_send_window(req, epoch, view - 2, length + 2, !header_sent, error || i + 1 == frames);
+            result = files_send_window(req, epoch, batch_start, view - 2, length + 2, !header_sent, error || i + 1 == frames);
             if (!burst) bmc_files_release();
             if (result != ESP_OK || error) goto done;
             header_sent = true;
@@ -759,7 +766,7 @@ static esp_err_t files_batch_http(httpd_req_t *req, uint32_t epoch)
     }
     /* Finish receiving before replying so neither direction pins lwIP buffers needed by the other. */
     httpd_resp_set_type(req, "application/octet-stream");
-    if (writing && burst) result = files_send_window(req, epoch, output, used, true, true);
+    if (writing && burst) result = files_send_window(req, epoch, xTaskGetTickCount(), output, used, true, true);
     else if (!streaming) result = file_send(req, output, used);
 done:
     burst_pipe_close(&pipe, second_window);

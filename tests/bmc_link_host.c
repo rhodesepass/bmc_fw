@@ -344,6 +344,16 @@ static int stall_at(size_t offset)
 static int stall_receiver(httpd_req_t *req) { return stall_at(req->offset); }
 static int stall_sender(httpd_req_t *req) { return stall_at(req->wire_len); }
 
+static unsigned trickle_calls;
+static int trickle_sender(httpd_req_t *req)
+{
+    assert(reply_leased);
+    if (!(++trickle_calls % 4)) { req->send_limit = 1; return 0; }
+    clock_ticks += pdMS_TO_TICKS(5000);
+    errno = EAGAIN;
+    return HTTPD_SOCK_ERR_TIMEOUT;
+}
+
 static void test_send_timeouts(char *auth)
 {
     static uint8_t upload[6 + 2 * FILE_HTTP_BURST_SIZE] = {2};
@@ -385,8 +395,19 @@ static void test_send_timeouts(char *auth)
     assert(api(&req) == ESP_FAIL && burst_calls == calls + 6 && clock_ticks - started == pdMS_TO_TICKS(5000));
     assert(!strcmp(file_failure.stage, "session") && req.wire_len == 32 && !memcmp(req.wire, wire, 32));
     disconnect_during_stall = false;
-    send_hook = NULL;
     ap_ready(auth);
+    uint8_t input[8 + 3 * 32] = {3, 0, 32, 0, 32, 0, 32, 0};
+    for (int i = 0; i < 3; ++i) {
+        input[8 + i * 32 + 6] = 2;
+        input[8 + i * 32 + 24] = 32;
+    }
+    send_hook = trickle_sender;
+    req = request("/v1/files/batch", auth, input, sizeof(input));
+    started = clock_ticks;
+    assert(api(&req) == ESP_FAIL && clock_ticks - started == FILE_HTTP_BATCH_TICKS);
+    assert(req.wire_len == 2 && !reply_leased && file_failure.socket_errno == ETIMEDOUT);
+    puts("intermittent 1-byte progress: 45s batch deadline released file reply");
+    send_hook = NULL;
 }
 
 static void test_recv_timeouts(char *auth)
