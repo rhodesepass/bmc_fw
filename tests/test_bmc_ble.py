@@ -26,10 +26,12 @@ class AdvertisingTests(unittest.TestCase):
             root = Path(directory)
             (root / "adv_policy_under_test.h").write_text(state + policy + commands + reserve + stop)
             binary = root / "adv"
-            subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror",
-                            "-I", str(root), str(tests / "ble_advertising_host.c"),
-                            "-o", str(binary)], check=True)
-            subprocess.run([str(binary)], check=True)
+            for extended in (0, 1):
+                subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror",
+                                f"-DCONFIG_BT_NIMBLE_EXT_ADV={extended}",
+                                "-I", str(root), str(tests / "ble_advertising_host.c"),
+                                "-o", str(binary)], check=True)
+                subprocess.run([str(binary)], check=True)
 
 
 class CommandsTest(unittest.IsolatedAsyncioTestCase):

@@ -6,6 +6,7 @@
 #include <stdint.h>
 esp_err_t bmc_debug_init(bmc_boot_t boot);
 bool BmcDebugChargeAllowed(void);
+bool bmc_debug_hci_allowed(void);
 void BmcDebugChargeHandoff(void);
 void bmc_debug_watch_boot(void);
 bool BmcDebugDataGrowth(bool active);

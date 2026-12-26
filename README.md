@@ -20,6 +20,31 @@ Linux 补丁 0025 与设备端 epnbmc 提供 USB 配网和 APP 请求 FEL 入口
 基于 ESP32-C3 / ESP-IDF 6.0.2 的板级管理固件，负责 D1s 启动服务、
 电源与电池管理、串口调试和固件更新。
 
+## USB 蓝牙适配器
+
+先部署本版 BMC 和支持 SPI op 10 的 D1s 内核，再启用配套的 USB 应用。
+Linux 进入 APP READY 后，应用通过 `/dev/epass-bmc-hci` 独占 BLE 控制器。
+请先断开手机管理器、结束蓝牙 HID 会话、关闭飞行模式并等固件更新完成。
+若本地连接与接管同时发生，优先保留本地连接。接管暂停本地管理广播、
+调试、HID、擦身收发，电源和电池查询仍走原 SPI 接口。
+关闭设备、退出 APP READY、启用飞行模式或连续 5 秒没有有效轮询会释放控制器，
+BMC 随后重新同步 NimBLE，按原策略恢复广播。正在恢复时，打开请求可重试。
+
+默认透传标准 BLE HCI。兼容模式需在首次收发前选择，限本次会话。
+C3 只对列出的经典蓝牙初始化命令生成应答，并在成功的 `Read Local Supported
+Features` 结果中清除 BR/EDR 不支持位。实际 LE 操作、配对、加密及控制器
+错误仍按真实结果转发。该模式供兼容性测试，硬件仅支持 BLE，无经典蓝牙或音频。
+
+SPI op 10 沿用 2052 字节帧、启动 epoch 和 CRC。请求字 5 和回复字 11 表示
+从偏移 96 开始的载荷长度。载荷头为小端 `u32 session, u32 id, u8 op,
+u8 status, u16 length`，其后最多一个含类型字节的 H4 包。子命令为
+`1 OPEN / 2 COMPAT / 3 TX / 4 RX / 5 CLOSE`。会话号非零，TX、RX 分别从
+1 编号，成功后递增并跳过 0，其他命令使用 0。重试上一笔成功的 TX 或 RX
+不会重复发送或消费数据。请求状态为 0，回复状态 0 至 4 依次表示成功、
+稍后重试、拒绝、故障、会话或序号过期。TX 支持 Command 和 LE ACL，RX 支持
+Event 和 LE ACL，ACL 数据上限 251 字节。扫描拥塞时优先舍弃广播报告，
+丢失控制事件或 ACL 时结束本次接管。主机回归运行 `python3 tests/test_bmc_runtime.py`。
+
 ## USB 维护结束
 
 D1s 处于 FEL 维护状态时，BMC 识别 UART3 上由 STX 和 ETX 包围的两种帧。仅更新 NAND 时，srgnboot 发送 `EPASS-DFU-DONE` 请求冷启动。组合更新通过 `EPASS-DFU-NEXT` 把下一次上电改回正常启动，但不立即复位，D1s 继续运行外设桥。主机完成 ESP 写入和回读后才请求重启 BMC。首次从未支持 NEXT 的固件升级时，复位后仍可能再进入 FEL 一次，主机按原端口完成启动。

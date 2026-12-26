@@ -167,6 +167,72 @@ static int ble_gatts_notify_custom(uint16_t conn, uint16_t attr, struct os_mbuf 
     return 0;
 }
 
+#if CONFIG_BT_NIMBLE_EXT_ADV
+#define BLE_INST_DEBUG 0
+#define BLE_ADDR_RANDOM 1
+#define BLE_HCI_LE_PHY_1M 1
+#define ble_gap_ext_adv_active(i) ble_gap_adv_active()
+#define ble_gap_ext_adv_stop(i) ble_gap_adv_stop()
+typedef struct { uint8_t type, val[6]; } ble_addr_t;
+struct ble_gap_ext_adv_params {
+    unsigned connectable, scannable, legacy_pdu, own_addr_type, itvl_min, itvl_max;
+    unsigned primary_phy, secondary_phy, sid;
+};
+static bool addr_cached, addr_programmed, fail_addr;
+static const uint8_t identity[6] = {1, 2, 3, 4, 5, 0xc0};
+static int ble_hs_id_copy_addr(int type, uint8_t *addr, int *nrpa)
+{
+    assert(type == BLE_ADDR_RANDOM && !nrpa && !critical_depth);
+    memcpy(addr, identity, sizeof(identity));
+    return 0;
+}
+static int ble_gap_ext_adv_set_addr(int instance, const ble_addr_t *addr)
+{
+    assert(instance == 0 && addr->type == BLE_ADDR_RANDOM && !visible && !advertising);
+    assert(!memcmp(addr->val, identity, sizeof(identity)));
+    if (fail_addr) return 1;
+    addr_cached = addr_programmed = true;
+    return 0;
+}
+static int ble_hs_adv_set_fields(const struct ble_hs_adv_fields *fields,
+                                 uint8_t *data, uint8_t *len, size_t capacity)
+{
+    assert(capacity == 31);
+    *len = 1;
+    data[0] = 0;
+    return fields->name ? ble_gap_adv_rsp_set_fields(fields) : ble_gap_adv_set_fields(fields);
+}
+static int ble_gap_ext_adv_configure(int instance, const struct ble_gap_ext_adv_params *p,
+                                     void *power, void (*cb)(void), void *arg)
+{
+    assert(!instance && !power && cb == gap_event && (arg != NULL) == visible);
+    assert(p->own_addr_type == (visible ? BLE_OWN_ADDR_PUBLIC : BLE_OWN_ADDR_RANDOM));
+    assert(p->connectable && p->scannable && p->legacy_pdu && !advertising);
+    return 0;
+}
+static int ble_gap_ext_adv_set_data(int instance, struct os_mbuf *om)
+{
+    assert(!instance && om && om->size);
+    return 0;
+}
+#define ble_gap_ext_adv_rsp_set_data ble_gap_ext_adv_set_data
+static int ble_gap_ext_adv_start(int instance, int duration, int max_events)
+{
+    assert(!instance && !duration && !max_events);
+    /* IDF 6.0.2 keeps rnd_addr_set across GAP stop/reset and configure.
+     * Its automatic address fallback runs only the very first time. */
+    if (!visible && !addr_cached) {
+        ble_addr_t addr = {.type = BLE_ADDR_RANDOM};
+        if (ble_hs_id_copy_addr(addr.type, addr.val, NULL) ||
+            ble_gap_ext_adv_set_addr(instance, &addr)) return 1;
+    }
+    if (!visible && !addr_programmed) return 1;
+    struct ble_gap_adv_params p = {0};
+    return ble_gap_adv_start(visible ? BLE_OWN_ADDR_PUBLIC : BLE_OWN_ADDR_RANDOM,
+                             NULL, BLE_HS_FOREVER, &p, gap_event, (void *)(uintptr_t)visible);
+}
+#endif
+
 #define CONFIG_BT_NIMBLE_MEMPOOL_RUNTIME_ALLOC 1
 #define CONFIG_BT_NIMBLE_MEMPOOL_BLOCK_REUSED 1
 #define CONFIG_BT_NIMBLE_TRANSPORT_EVT_COUNT 30
@@ -481,5 +547,21 @@ int main(void)
     flying = false;
     poll(false);
     assert(advertising);
+#if CONFIG_BT_NIMBLE_EXT_ADV
+    for (int i = 0; i < 3; ++i) {
+        assert(addr_cached && !ble_gap_adv_stop());
+        addr_programmed = false; /* HCI Reset deletes controller advertising sets. */
+        resume_advertising(false);
+        assert(advertising && addr_programmed && !visible);
+    }
+    assert(!ble_gap_adv_stop());
+    addr_programmed = false;
+    fail_addr = true;
+    resume_advertising(false);
+    assert(!advertising && adv_pending);
+    fail_addr = false;
+    poll(false);
+    assert(advertising && addr_programmed);
+#endif
     test_cast();
 }

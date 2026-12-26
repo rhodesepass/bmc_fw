@@ -1,4 +1,5 @@
 #include "bmc_runtime.h"
+#include "bmc_hci.h"
 #include "bmc_lifecycle.h"
 #include "bmc_recovery.h"
 #include "bmc_debug.h"
@@ -157,7 +158,7 @@ unsigned bmc_runtime_sample_load(void)
     unsigned flags = 0;
     if (bmc_link_ap_active()) flags |= BAT_LOAD_AP;
     else if (bmc_link_active()) flags |= BAT_LOAD_STA;
-    if (ble_debug_connected()) flags |= BAT_LOAD_BLE;
+    if (ble_debug_connected() || bmc_hci_active()) flags |= BAT_LOAD_BLE;
     if (bmc_pass_scan_active()) flags |= BAT_LOAD_SCAN;
     bool streaming;
     if (bmc_files_activity(&streaming)) flags |= streaming ? BAT_LOAD_STREAM : BAT_LOAD_FILE;
@@ -212,6 +213,7 @@ static int battery_tte(const bat_gauge_snapshot_t *snapshot, bool valid)
 
 void bmc_runtime_reset(void)
 {
+    bmc_hci_cancel();
     charge_deadline_ms = 0;
     /* A lost commit/rollback reply can force a D1 watchdog restart. Let that
      * boot reach Linux at the default rate even if the SPI fault persists. */
@@ -306,7 +308,7 @@ static void receive(uint64_t now)
     const uint32_t *request = reply;
     if (!reply || xQueueReceive(incoming, reply, 0) != pdTRUE) return;
     if (request[0] != MAGIC || request[1] != 1 || !request[2] ||
-        request[3] < 1 || request[3] > BMC_OP_CHARGE_DONE ||
+        request[3] < 1 || request[3] > BMC_OP_HCI ||
         esp_rom_crc32_le(0, (const uint8_t *)request, FRAME_SIZE - 4) != request[512]) return;
     if (request[3] == 4) {
         if (!request[5] || request[5] > 200 ||
@@ -316,8 +318,10 @@ static void receive(uint64_t now)
         for (unsigned i = 96 + request[5]; i < 2048; ++i) if (bytes[i]) return;
     } else if (request[3] == 8) {
         for (unsigned i = 6; i < 512; ++i) if (request[i]) return;
-    } else if (request[3] == 7) {
-        if (request[5] < 4 || request[5] > BMC_FILES_WIRE_SIZE) return;
+    } else if (request[3] == 7 || request[3] == BMC_OP_HCI) {
+        bool hci = request[3] == BMC_OP_HCI;
+        if (request[5] < (hci ? BMC_HCI_HEADER : 4) ||
+            request[5] > (hci ? BMC_HCI_MAX : BMC_FILES_WIRE_SIZE)) return;
         const uint8_t *bytes = (const uint8_t *)request;
         for (unsigned i = 24; i < 96; ++i) if (bytes[i]) return;
         for (unsigned i = 96 + request[5]; i < 2048; ++i) if (bytes[i]) return;
@@ -375,6 +379,12 @@ static void receive(uint64_t now)
         }
     } else if (!control_handler || app_ota_pending() || lifecycle.state == BMC_APP_STOPPING) {
         result = 2;
+    } else if (op == BMC_OP_HCI) {
+        result = 2;
+        if (bmc_runtime_app_ready() && !fel_sequence && bmc_debug_hci_allowed()) {
+            payload_length = bmc_hci_exchange((uint8_t *)&reply[24], request[5], now);
+            result = payload_length ? 0 : 3;
+        }
     } else if (op == 8) {
         result = 2;
 #ifdef EPASS_TOUCH_PAYLOAD
@@ -497,7 +507,7 @@ static void receive(uint64_t now)
     reply[8] = valid ? snapshot.vbat_filt_mv : 0;
     reply[9] = valid ? (uint32_t)snapshot.soc_pct : 0;
     reply[10] = now / 1000;
-    if (op == 6 || op == 8) reply[11] = payload_length;
+    if (op == 6 || op == 8 || op == BMC_OP_HCI) reply[11] = payload_length;
     /* Reserved zero means no estimate (also for older firmware). */
     reply[12] = (uint32_t)(battery_ttf(&snapshot, valid) + 1);
     reply[13] = bmc_pass_unread_count();
@@ -651,6 +661,8 @@ void bmc_runtime_poll(void)
     if (uart_trial_until && now >= uart_trial_until) uart_declined = true;
     if (uart_declined && boot_uart_baud != UART_BOOT_DEFAULT) restore_boot_uart();
     receive(now);
+    if (bmc_hci_active() && (!bmc_runtime_app_ready() || fel_sequence || !bmc_debug_hci_allowed()))
+        bmc_hci_cancel();
     if (charge_deadline_ms && now >= charge_deadline_ms && BmcDebugChargeAllowed()) {
         ESP_LOGW(TAG, "charge display timed out before boot handoff, returning to sleep");
         cut_power(false);

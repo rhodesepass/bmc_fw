@@ -1676,8 +1676,11 @@ static void test_embedded_touch(void)
     bmc_runtime_set_control(NULL);
 }
 
+#include "bmc_hci_host.h"
+
 int main(void)
 {
+    test_hci();
     test_embedded_touch();
     test_battery_status();
     test_protocol();

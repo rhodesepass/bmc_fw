@@ -10,6 +10,7 @@ MAIN = Path(__file__).resolve().parents[1] / "main"
 PROJECT = """cmake_minimum_required(VERSION 3.20)
 project(images NONE)
 set(COMPONENT_LIB images)
+add_library(images INTERFACE)
 function(idf_component_register)
 endfunction()
 function(idf_build_get_property out key)

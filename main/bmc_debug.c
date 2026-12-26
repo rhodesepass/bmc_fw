@@ -1,4 +1,5 @@
 #include "bmc_debug.h"
+#include "bmc_hci.h"
 #include "ble_sec.h"
 #include "bmc_pass.h"
 #include "bootinfo.h"
@@ -615,7 +616,8 @@ esp_err_t bmc_debug_self_ota_begin(void)
     if (!control_lock) return ESP_ERR_INVALID_STATE;
     xSemaphoreTake(control_lock, portMAX_DELAY);
     esp_err_t err = ESP_ERR_INVALID_STATE;
-    if (boot_decided && !sleep_preparing && !self_ota_active && !app_ota_pending() && !download_at) {
+    if (boot_decided && !sleep_preparing && !self_ota_active && !app_ota_pending() && !download_at &&
+        !bmc_hci_active()) {
         self_ota_active = true;
         err = ESP_OK;
     }
@@ -645,6 +647,12 @@ esp_err_t bmc_debug_link_command(const char *request, char *response, size_t cap
 }
 
 /* Called by the runtime with control_lock held. */
+bool bmc_debug_hci_allowed(void)
+{
+    return boot_decided && !sleep_preparing && !self_ota_active && !app_ota_pending() &&
+           !bmc_ota_committed() && !download_at && !rescue_mode && !bmc_flight_mode();
+}
+
 bool BmcDebugChargeAllowed(void)
 {
     return boot_decided && !sleep_preparing && !self_ota_active && !app_ota_pending() &&
@@ -680,7 +688,8 @@ bool bmc_debug_prepare_sleep(void)
     if (!control_lock) return false;
     if (xSemaphoreTake(control_lock, 0) != pdTRUE) return false;
     if (!sleep_preparing && boot_decided && !self_ota_active &&
-        !app_ota_pending() && !download_at && !rescue_mode && bmc_runtime_can_sleep()) {
+        !app_ota_pending() && !download_at && !rescue_mode && bmc_runtime_can_sleep() &&
+        !bmc_hci_active()) {
         ble_sec_flush_nvs();
         sleep_preparing = true;
     }
@@ -804,7 +813,7 @@ static void debug_task(void *arg)
     bool finish_requested = false, next_requested = false;
     for (;;) {
         ESP_ERROR_CHECK(esp_task_wdt_reset());
-        TickType_t wait = bmc_tcp_poll_fast() ? 1 : pdMS_TO_TICKS(10);
+        TickType_t wait = bmc_hci_active() || bmc_tcp_poll_fast() ? 1 : pdMS_TO_TICKS(10);
         int n = uart_read_bytes(UART_NUM_0, bytes, sizeof(bytes), wait);
         if (n > 0) {
             append(&uart_log, bytes, n);
@@ -871,10 +880,12 @@ static void debug_task(void *arg)
 #endif
                 ble_sec_set_runtime_flags(rescue_mode, app_ready);
                 ble_debug_poll_security();
-                ble_debug_poll_advertising(bmc_link_ap_active());
-                ble_debug_poll_pass(app_ready,
-                                    rescue_mode || self_ota_active || app_ota_pending() ||
-                                    bmc_link_active() || bmc_files_stream_session() != 0);
+                if (!bmc_hci_active()) {
+                    ble_debug_poll_advertising(bmc_link_ap_active());
+                    ble_debug_poll_pass(app_ready,
+                                        rescue_mode || self_ota_active || app_ota_pending() ||
+                                        bmc_link_active() || bmc_files_stream_session() != 0);
+                }
                 bmc_link_poll_owner(ble_debug_connection_id());
                 bool terminal = ble_debug_uart_subscribed();
                 if (terminal) send_history(&uart_log, ble_debug_publish_uart);

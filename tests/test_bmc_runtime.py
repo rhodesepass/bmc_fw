@@ -29,7 +29,11 @@ class RuntimeHostTests(unittest.TestCase):
     def test_actual_runtime_and_lifecycle(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            for name in ("esp_err.h", "esp_attr.h", "esp_app_desc.h", "esp_log.h",
+            ble = (TESTS.parent / "main/ble_debug.c").read_text()
+            (root / "takeover_under_test.h").write_text(
+                ble[ble.index("static struct ble_npl_event hci_pause"):
+                    ble.index("static bool reserve_hci_events(")])
+            for name in ("esp_err.h", "esp_attr.h", "esp_app_desc.h", "esp_log.h", "esp_bt.h",
                          "esp_random.h", "esp_rom_crc.h", "esp_timer.h", "esp_memory_utils.h", "sdkconfig.h",
                          "driver/gpio.h", "driver/spi_common.h", "driver/uart.h",
                          "soc/spi_periph.h", "esp_rom_gpio.h",

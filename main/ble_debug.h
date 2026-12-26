@@ -12,6 +12,7 @@ typedef struct {
 
 /* Initialize NVS before this function. Callbacks run on a dedicated worker task. */
 esp_err_t ble_debug_init(const ble_debug_callbacks_t *callbacks);
+esp_err_t ble_debug_hci_request(void);
 esp_err_t ble_debug_stop(void);
 esp_err_t ble_debug_adv_command(const char *request, char *response, size_t capacity);
 unsigned ble_debug_radio_flags(void);

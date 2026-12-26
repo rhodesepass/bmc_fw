@@ -1,4 +1,5 @@
 #include "ble_debug.h"
+#include "bmc_hci.h"
 #include "ble_crypto.h"
 #include "ble_sec.h"
 #include "bmc_link.h"
@@ -62,7 +63,7 @@ static enum { ADV_AUTO, ADV_FAST, ADV_SLOW, ADV_OFF } adv_policy;
 #define AP_FAST_ADV_MS 30000
 static bool adv_pending, adv_synced, adv_updating, wifi_ap_active;
 static bool adv_payload_dirty, sync_retry;
-static bool stop_started;
+static bool stop_started, hci_pending;
 static TickType_t sync_failed_at;
 static bool ap_fast_window;
 static TickType_t ap_fast_since;
@@ -176,6 +177,14 @@ static bool start_advertising(bool slow)
     };
     if (ble_gap_ext_adv_active(BLE_INST_DEBUG)) (void)ble_gap_ext_adv_stop(BLE_INST_DEBUG);
     if (ble_gap_ext_adv_configure(BLE_INST_DEBUG, &params, NULL, gap_event, (void *)(uintptr_t)hid)) return false;
+    if (!hid) {
+        /* HCI Reset removes the controller's advertising sets. NimBLE 6.0.2
+         * keeps rnd_addr_set across stop and configure, so its fallback can
+         * skip programming the management identity after a USB handoff. */
+        ble_addr_t addr = {.type = BLE_ADDR_RANDOM};
+        if (ble_hs_id_copy_addr(addr.type, addr.val, NULL) ||
+            ble_gap_ext_adv_set_addr(BLE_INST_DEBUG, &addr)) return false;
+    }
     struct os_mbuf *adv_om = ble_hs_mbuf_from_flat(adv_buf, adv_len);
     if (!adv_om || ble_gap_ext_adv_set_data(BLE_INST_DEBUG, adv_om)) return false;
     struct os_mbuf *rsp_om = ble_hs_mbuf_from_flat(rsp_buf, rsp_len);
@@ -240,7 +249,7 @@ static void resume_advertising(bool reconnect)
         ap_fast_window = true;
     }
     bool off = bmc_flight_mode() || adv_policy == ADV_OFF;
-    bool start = !off && adv_synced && !adv_updating && connection == BLE_HS_CONN_HANDLE_NONE;
+    bool start = !off && adv_synced && !adv_updating && !hci_pending && connection == BLE_HS_CONN_HANDLE_NONE;
     bool slow = want_slow_advertising(security_fast);
     if (start) adv_updating = true;
     else if (!off) adv_pending = true;
@@ -449,6 +458,7 @@ void ble_debug_note_rescue_key(void)
 
 unsigned ble_debug_radio_flags(void)
 {
+    if (bmc_hci_active()) return 1;
     unsigned flags = ble_debug_connected() || ble_gap_adv_active() ? 1u : 0u;
 #if CONFIG_BT_NIMBLE_EXT_ADV
     if (ble_gap_ext_adv_active(BLE_INST_PASS) || ble_gap_disc_active()) flags |= 2u;
@@ -1057,6 +1067,61 @@ static void host_task(void *arg)
     nimble_port_freertos_deinit();
 }
 
+static struct ble_npl_event hci_pause, hci_enter;
+
+static bool hci_idle_locked(void)
+{
+    return adv_synced && !adv_updating && !stop_started && !bmc_flight_mode() &&
+           connection == BLE_HS_CONN_HANDLE_NONE && cast.phase == HIDDEN &&
+           !command_busy && !file_worker_busy;
+}
+
+static void hci_takeover(struct ble_npl_event *event)
+{
+    /* A complete event-queue turn after stopping GAP lets a racing local
+     * connection win. Never transfer an existing management or HID link. */
+    bool idle = event == &hci_enter && !ble_gap_adv_active();
+#if CONFIG_BT_NIMBLE_EXT_ADV
+    idle = idle && !ble_gap_ext_adv_active(BLE_INST_PASS) && !ble_gap_disc_active();
+#endif
+    portENTER_CRITICAL(&state_lock);
+    bool ready = idle && hci_idle_locked();
+    if (ready) adv_synced = adv_pending = sync_retry = false;
+    portEXIT_CRITICAL(&state_lock);
+    if (ready) bmc_pass_set_rf_status(BMC_PASS_RF_OFF, false, false, 0, 0);
+
+    /* Stay on the NimBLE event task, with its GATT database and memory pools
+     * intact. The SPI task and the controller continue to run independently. */
+    bmc_hci_run(ready);
+    portENTER_CRITICAL(&state_lock);
+    hci_pending = false;
+    adv_pending = true;
+    portEXIT_CRITICAL(&state_lock);
+    if (ready) ble_hs_sched_reset(BLE_HS_EUNKNOWN);
+}
+
+static void hci_stop_gap(struct ble_npl_event *event)
+{
+    bool ok = !ble_gap_adv_active() || !ble_gap_adv_stop();
+#if CONFIG_BT_NIMBLE_EXT_ADV
+    if (ble_gap_ext_adv_active(BLE_INST_PASS) && ble_gap_ext_adv_stop(BLE_INST_PASS)) ok = false;
+    if (ble_gap_disc_active() && ble_gap_disc_cancel()) ok = false;
+#endif
+    if (ok) ble_npl_eventq_put(nimble_port_get_dflt_eventq(), &hci_enter);
+    else hci_takeover(event);
+}
+
+esp_err_t ble_debug_hci_request(void)
+{
+    portENTER_CRITICAL(&state_lock);
+    bool idle = !hci_pending && hci_idle_locked();
+    bool restoring = hci_pending || !adv_synced || adv_updating;
+    if (idle) hci_pending = true;
+    portEXIT_CRITICAL(&state_lock);
+    if (idle) ble_npl_eventq_put(nimble_port_get_dflt_eventq(), &hci_pause);
+    return idle ? ESP_OK : restoring ? ESP_ERR_NOT_FINISHED : ESP_ERR_INVALID_STATE;
+}
+
 static bool reserve_hci_events(void)
 {
 #if CONFIG_BT_NIMBLE_MEMPOOL_RUNTIME_ALLOC && CONFIG_BT_NIMBLE_MEMPOOL_BLOCK_REUSED
@@ -1126,6 +1191,8 @@ esp_err_t ble_debug_init(const ble_debug_callbacks_t *cb)
         nimble_port_deinit();
         goto fail;
     }
+    ble_npl_event_init(&hci_pause, hci_stop_gap, NULL);
+    ble_npl_event_init(&hci_enter, hci_takeover, NULL);
     nimble_port_freertos_init(host_task);
     /* Keep the boot counter armed until the asynchronous address and GATT
      * setup succeeds. The caller restarts on timeout, reclaiming both tasks. */

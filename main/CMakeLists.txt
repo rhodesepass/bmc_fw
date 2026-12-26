@@ -9,6 +9,7 @@ idf_component_register(
         "bmc_sleep.c"
         "bmc_time.c"
         "bmc_runtime.c"
+        "bmc_hci.c"
         "bmc_lifecycle.c"
         "bmc_recovery.c"
         "bmc_link.c"
@@ -56,6 +57,10 @@ idf_component_register(
         esp_driver_i2c
         esp_adc
 )
+
+# ESP-IDF's legacy NimBLE VHCI callbacks are private. Install a dispatcher
+# when NimBLE registers them, so ownership can change without rebuilding GATT.
+target_link_options(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=esp_vhci_host_register_callback")
 
 foreach(ext html js)
     set(page "${CMAKE_CURRENT_LIST_DIR}/../web/ota.${ext}")
