@@ -357,24 +357,25 @@ static void nvs_load_all(void)
 #endif
 }
 
-static void nvs_save_bond_slot(unsigned slot)
+/* A failed LRU flush must stay dirty so the next flush can retry it. */
+static bool nvs_save_bond_slot(unsigned slot, const ble_bond_record_t *record)
 {
-    if (slot >= BLE_SEC_MAX_BONDS || !bonds[slot].valid) return;
+    if (slot >= BLE_SEC_MAX_BONDS || !record) return false;
 #ifdef ESP_PLATFORM
     nvs_handle_t h;
-    if (nvs_open("ble_bonds", NVS_READWRITE, &h) != ESP_OK) return;
+    if (nvs_open("ble_bonds", NVS_READWRITE, &h) != ESP_OK) return false;
     char key[4];
     snprintf(key, sizeof(key), "b%u", slot);
-    if (nvs_set_blob(h, key, &bonds[slot].rec, sizeof(ble_bond_record_t)) == ESP_OK) {
-        nvs_commit(h);
-        bonds[slot].nvs_lru_gen = bonds[slot].rec.lru_gen;
-    }
+    esp_err_t err = nvs_set_blob(h, key, record, sizeof(*record));
+    if (err == ESP_OK) err = nvs_commit(h);
     nvs_close(h);
+    if (err != ESP_OK) return false;
 #else
     mock_nvs_bond_present[slot] = true;
-    mock_nvs_bonds[slot] = bonds[slot].rec;
-    bonds[slot].nvs_lru_gen = bonds[slot].rec.lru_gen;
+    mock_nvs_bonds[slot] = *record;
 #endif
+    bonds[slot].nvs_lru_gen = record->lru_gen;
+    return true;
 }
 
 /* Keep the live slot usable for a retry until its removal is confirmed. */
@@ -516,7 +517,7 @@ static size_t finalize_pair_locked(uint8_t *out, size_t out_cap)
     int slot = select_bond_slot_locked(hs_prev_bond_id);
     ble_bond_record_t rec = {0};
     rec.ver = 1;
-    rec.lru_gen = ++global_lru_gen;
+    rec.lru_gen = global_lru_gen + 1;
     rec.created_s = current_unix_s();
     memcpy(rec.bond_id, bond_id, 8);
     memcpy(rec.ltk, hs_cand_ltk, 32);
@@ -525,9 +526,18 @@ static size_t finalize_pair_locked(uint8_t *out, size_t out_cap)
     rec.name_len = (uint8_t)nlen;
     memcpy(rec.client_name, trunc, nlen);
 
-    bonds[slot].valid = true;
+    /* Keep the previous binding available until the replacement is durable. */
+    if (!nvs_save_bond_slot((unsigned)slot, &rec)) {
+        ble_zeroize(&rec, sizeof(rec));
+        last_paired_valid = false;
+        if (hs_mode != BLE_PAIR_MODE_RESCUE) close_pair_window_locked();
+        reset_handshake_locked();
+        return set_auth_error_locked(BLE_AUTH_ERR_AUTH_FAILED, out, out_cap);
+    }
     bonds[slot].rec = rec;
-    nvs_save_bond_slot((unsigned)slot);
+    bonds[slot].valid = true;
+    global_lru_gen = rec.lru_gen;
+    ble_zeroize(&rec, sizeof(rec));
 
     /* Compute tag_s = HMAC-SHA256(k_conf, "PAIR-S2C" || bond_id || N_C || N_S)[0..15] */
     uint8_t msg[8 + 8 + 16 + 16];
@@ -933,8 +943,8 @@ size_t ble_sec_auth_write(uint32_t conn_id, uint64_t now_ms, const uint8_t *in, 
         resume_fails = 0;
         resume_blocked_until = 0;
         bonds[slot].rec.lru_gen = ++global_lru_gen;
-        if (bonds[slot].rec.lru_gen - bonds[slot].nvs_lru_gen >= LRU_FLUSH_DELTA)
-            nvs_save_bond_slot((unsigned)slot);
+        if (bonds[slot].valid && bonds[slot].rec.lru_gen - bonds[slot].nvs_lru_gen >= LRU_FLUSH_DELTA)
+            (void)nvs_save_bond_slot((unsigned)slot, &bonds[slot].rec);
         reset_handshake_locked();
         uint8_t ok_pkt[2] = {BLE_AUTH_OP_AUTH_OK, 0x00};
         out_len = set_auth_reply_locked(ok_pkt, sizeof(ok_pkt), reply, reply_cap);
@@ -1211,7 +1221,7 @@ void ble_sec_flush_nvs(void)
     lock_sec();
     for (unsigned i = 0; i < BLE_SEC_MAX_BONDS; ++i) {
         if (bonds[i].valid && bonds[i].rec.lru_gen != bonds[i].nvs_lru_gen)
-            nvs_save_bond_slot(i);
+            (void)nvs_save_bond_slot(i, &bonds[i].rec);
     }
     unlock_sec();
 }
@@ -1290,6 +1300,11 @@ int ble_sec_command(bool from_ble, uint32_t active_conn_id, uint64_t now_ms,
         if (accept) {
             finalize_pair_locked(NULL, 0);
             auth_notify_pending = cur_conn_id != 0;
+            if (!last_paired_valid) {
+                snprintf(response, capacity, "bond not saved");
+                rc = -1;
+                goto done;
+            }
             snprintf(response, capacity, "{\"state\":\"paired\"}");
         } else {
             note_pair_failure_locked();

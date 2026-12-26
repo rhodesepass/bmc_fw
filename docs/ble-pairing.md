@@ -204,13 +204,15 @@ https://epnext.iccmc.cc/pair#v=1&mode=ble&id=001122334455&ticket=AAECAwQFBgcICQo
        - 确认通过：落盘 NVS、关闭常规窗口（救援模式保持在线直至退出/重启）、激活当前连接加密，返回 `[0x25, 0x00 (DONE), bond_id (8B), tag_s (16B)]`（26 B）；客户端校验 `tag_s` 后保存 `(id, bond_id, LTK)`。
        - 拒绝或超时：清零临时状态，返回 `[0x7F, ERR_USER_REJECTED (0x05)]` 或 `[0x7F, ERR_TIMEOUT (0x06)]`。
 
+三种配对方式都在绑定写入并提交成功后才返回 `DONE`。打开 NVS、写入或提交失败时，C3 返回 `[0x7F, ERR_AUTH_FAILED (0x03)]`，结束本次握手，保留原内存槽位。客户端应保留原绑定，不能保存本次候选记录。常规配对窗口随之关闭，重试时在通行证上重新进入「设置 → 连接与设备 → 蓝牙与设备 → 配对新设备」。齿轮救援模式保持在线，可重新发起配对。
+
 ### 4.4 `auth` 错误码（`OP_ERROR = 0x7F`，2 B：`[0x7F, err_code]`）
 
 | 错误码 | 名称 | 含义 |
 | --- | --- | --- |
 | `0x01` | `ERR_PAIRING_CLOSED` | 常规配对窗口未开启或已超时关闭 |
 | `0x02` | `ERR_RESCUE_INACTIVE` | 当前未处于统一齿轮救援态 |
-| `0x03` | `ERR_AUTH_FAILED` | `ticket` 无效/过期/已用，或确认 MAC 校验失败 |
+| `0x03` | `ERR_AUTH_FAILED` | `ticket` 无效、过期或已用，确认 MAC 校验失败，或绑定未能保存 |
 | `0x04` | `ERR_UNKNOWN_BOND` | `bond_id` 不存在（已被解绑、LRU 淘汰或恢复出厂） |
 | `0x05` | `ERR_USER_REJECTED` | 用户在板端拒绝了 6 位比对码配对 |
 | `0x06` | `ERR_TIMEOUT` | 等待板端 UI 确认或电源键按下超时 |
@@ -267,7 +269,7 @@ https://epnext.iccmc.cc/pair#v=1&mode=ble&id=001122334455&ticket=AAECAwQFBgcICQo
 - **代数 LRU 与 Flash 磨损控制**：
   - 使用单调递增的 `lru_gen`（而非墙钟时间）决定淘汰顺序，避免设备未校时或改时间导致 LRU 错乱。
   - 写入新绑定时优先原地覆盖匹配 `prev_bond_id` 的槽位，其次选空槽，8 槽全满时淘汰 `lru_gen` 最小的槽位。
-  - 日常 `RESUME` 仅在 RAM 递增该槽位 `lru_gen`；仅当发生新配对/解绑、内存与 NVS 代数差 `≥ 16`，或关机进入 Deep Sleep 前（`bmc_debug_prepare_sleep`）才刷回 NVS。
+  - 日常 `RESUME` 在 RAM 递增该槽位的 `lru_gen`。与已保存代数相差至少 16 时尝试写回，进入深睡前也会刷新有差异的槽位。写回失败时保留代数差，运行期间可再次尝试。新配对和解绑各自立即更新存储。
 
 ### 6.2 与 Wi-Fi 管理会话的衔接
 
@@ -292,6 +294,8 @@ https://epnext.iccmc.cc/pair#v=1&mode=ble&id=001122334455&ticket=AAECAwQFBgcICQo
 | `ble-unpair <bond_id\|all>` | SPI / 已认证 BLE | 解绑指定设备或清空全部 8 槽（若解绑当前连接，回复后主动断开） |
 | `ble-name` | SPI / 已认证 BLE | 查询当前自定义名称 `alias` 与默认名 |
 | `ble-name-set <UTF-8>` | SPI / 已认证 BLE | 设置自定义名称（空参数清除），立即刷新广播与 Scan Response |
+
+数字比对确认后若保存失败，`ble-pair-confirm` 返回错误，`ble-pair-status` 回到 `idle`。固件内部错误为 `bond not saved`，SPI 调用方应检查命令是否成功，不能依赖错误文本透传。
 
 单台解绑未能保存时，命令返回错误 `bond not removed`。批量解绑会继续尝试其他槽位，只有全部成功才返回 `{"unpaired":"all"}`。部分失败时返回错误和剩余数量，例如 `{"remaining":1}`。此时用 `ble-bonds` 核对保留的设备，再重试。若当前连接已成功解绑，即使其他槽位失败，仍会在回复后断开。
 
