@@ -26,6 +26,10 @@ typedef int esp_err_t;
 #define ESP_MAC_BT 1
 #define EPASS_PLATFORM "srgncity"
 #define EPASS_MODEL_MAX 48
+#define bmc_layout_id() 2u
+#define bmc_layout_slot_size() 1966080u
+#define bmc_layout_bridge() 0u
+#define bmc_layout_slot() "ota_0"
 static const char boot_model[] = "ArkEPassNext R0.6\"test\\";
 static esp_err_t esp_read_mac(uint8_t *mac, int type) {
     assert(type == ESP_MAC_BT);
@@ -40,9 +44,9 @@ static const struct app_desc *esp_app_get_description(void) {
 '''
         main = r'''
 int main(void) {
-    char response[506], small[8];
+    char response[493], small[8];
     assert(run_command(1, "device-info", response, sizeof(response), 1) == ESP_OK);
-    assert(strlen(response) + 3 < 512);
+    assert(strlen(response) + 3 <= 492);
     puts(response);
     assert(run_command(1, "device-info", small, sizeof(small), 1) == ESP_ERR_INVALID_SIZE);
     return 0;
@@ -58,6 +62,8 @@ int main(void) {
         self.assertEqual(result['device_id'], '0123456789ab')
         self.assertTrue(result['capabilities']['wifi_ap_owned'])
         self.assertEqual(result['platform'], 'srgncity')
+        self.assertEqual((result['bmc_layout'], result['bmc_slot_size'], result['bmc_slot'],
+                          result['bmc_migration']), (2, 1966080, 'ota_0', 0))
         self.assertEqual(result['model'], 'ArkEPassNext R0.6"test\\')
         self.assertNotIn('board', result)
         self.assertNotIn('panel', result)

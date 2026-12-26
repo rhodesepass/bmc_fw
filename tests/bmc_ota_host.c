@@ -1,6 +1,10 @@
 #include "bmc_ota_stub.h"
 #include "../main/bmc_ota.c"
 
+unsigned bmc_layout_id(void) { return slots[1].size == BMC_LARGE_SLOT_BYTES ? 2 : 1; }
+uint32_t bmc_layout_slot_size(void) { return slots[1].size; }
+unsigned bmc_layout_bridge(void) { return 0; }
+
 esp_err_t bmc_debug_self_ota_begin(void) { if (busy) return ESP_ERR_INVALID_STATE; busy=true; return ESP_OK; }
 void bmc_debug_self_ota_end(void) { unlock_calls++; busy=false; }
 bool bmc_link_session_valid(uint32_t epoch) { assert(epoch==42); return ++session_calls < expire_on_call; }
@@ -46,6 +50,18 @@ int main(void)
     assert(strstr(request.response,"\"staged\":false,\"committed\":false,\"reboot_pending\":false"));
     assert(strstr(request.response,"v\\\"\\\\\\u000a"));
     assert(!begin_calls && !busy);
+    reset();
+    slots[1].size = BMC_LARGE_SLOT_BYTES;
+    assert(bmc_ota_stage_begin(sizeof(image), (uint8_t[32]){0}) == ESP_OK);
+    assert(bmc_ota_stage_write(image, sizeof(image)) == ESP_ERR_INVALID_ARG && !begin_calls);
+    memcpy(image+288, BMC_BRIDGE_TAG, 8);
+    assert(bmc_ota_stage_begin(sizeof(image), (uint8_t[32]){0}) == ESP_OK);
+    assert(bmc_ota_stage_write(image, sizeof(image)) == ESP_ERR_INVALID_ARG && !begin_calls);
+    memcpy(image+288, BMC_LAYOUT_TAG, 8);
+    assert(bmc_ota_stage_begin(sizeof(image), (uint8_t[32]){0}) == ESP_OK);
+    assert(bmc_ota_stage_write(image, 288) == ESP_OK && !begin_calls);
+    assert(bmc_ota_stage_write(image+288, 8) == ESP_OK && begin_calls == 1);
+    slots[1].size = 16384;
     reset(); digest[0]=0;
     assert(bmc_ota_http(&request,42,scratch)==ESP_OK && strstr(request.response,"sha256_required"));
     assert(!begin_calls && !busy);

@@ -18,7 +18,7 @@ void spl_nand_get_stats(spl_nand_stats_t *stats);
 
 esp_err_t spl_nand_prepare(void);
 esp_err_t spl_nand_boot(bool fel);
-/* One NAND boot only. Preserves NVS and the normal boot and logo headers. */
+/* One NAND boot only. Preserves NVS and the normal header. */
 esp_err_t SplNandBootCharge(void);
 esp_err_t spl_nand_hold(void);
 bool spl_nand_is_fel(void);

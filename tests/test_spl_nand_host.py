@@ -8,7 +8,7 @@ import unittest
 
 TESTS = Path(__file__).resolve().parent
 HEADERS = (
-    "esp_err.h", "driver/gpio.h", "sdkconfig.h", "driver/spi_slave.h",
+    "esp_err.h", "esp_rom_crc.h", "driver/gpio.h", "sdkconfig.h", "driver/spi_slave.h",
     "esp_private/spi_slave_internal.h", "esp_attr.h", "esp_heap_caps.h", "esp_app_desc.h", "esp_mac.h", "nvs.h",
     "esp_intr_alloc.h", "esp_log.h", "esp_partition.h", "hal/dma_types.h", "freertos/FreeRTOS.h",
     "freertos/task.h", "freertos/semphr.h", "esp_check.h", "esp_cpu.h", "esp_timer.h",
@@ -17,6 +17,12 @@ HEADERS = (
 
 @unittest.skipUnless(shutil.which("cc"), "host C compiler unavailable")
 class SplNandHostTests(unittest.TestCase):
+    @staticmethod
+    def image(unified=False):
+        image = os.getenv("EPASS_SRGNBOOT_IMAGE")
+        if image and (Path(image).read_bytes()[48:52] == b"SC8S") == unified:
+            return image
+
     @classmethod
     def setUpClass(cls):
         cls.temporary = tempfile.TemporaryDirectory()
@@ -34,7 +40,7 @@ class SplNandHostTests(unittest.TestCase):
         result = subprocess.run([
             "cc", "-std=c11", "-Wall", "-Wextra", "-Werror",
             "-I", str(root), "-I", str(TESTS), str(TESTS / "spl_nand_host.c"),
-            "-o", str(cls.binary),
+            "-lz", "-o", str(cls.binary),
         ], capture_output=True, text=True)
         if result.returncode:
             raise AssertionError(result.stderr)
@@ -44,11 +50,24 @@ class SplNandHostTests(unittest.TestCase):
         binary = root / "spl_nand_fast_host"
         subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
                         "-DCONFIG_BMC_FAST_SPI_SLAVE=1", "-I", str(root), "-I", str(TESTS),
-                        str(TESTS / "spl_nand_host.c"), "-o", str(binary)], check=True)
+                        str(TESTS / "spl_nand_host.c"), "-lz", "-o", str(binary)], check=True)
         for mode in ([], ["52-pages"], ["bad-checksum"], ["bad-size"], ["runtime-wide"], ["trace"], ["logo"], ["initial-reset"], ["rescue-nvs"], ["manual-failure"]):
             subprocess.run([str(binary), *mode], check=True)
-        if image := os.getenv("EPASS_SRGNBOOT_IMAGE"):
+        if image := self.image():
             subprocess.run([binary, "logo", image], check=True)
+
+    def test_streamed_logo_with_unified_spl(self):
+        root = Path(self.temporary.name)
+        for fast in (0, 1):
+            binary = root / f"unified_{fast}"
+            subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
+                            f"-DCONFIG_BMC_FAST_SPI_SLAVE={fast}", "-DEPASS_UNIFIED_SPL=1",
+                            "-I", str(root), "-I", str(TESTS), str(TESTS / "spl_nand_host.c"),
+                            "-lz", "-o", str(binary)], check=True)
+            for mode in ("stream", "bad-checksum", "rescue-nvs"):
+                subprocess.run([binary, mode], check=True)
+            if image := self.image(unified=True):
+                subprocess.run([binary, "stream", image], check=True)
 
     def test_reuse_asserted_reset_only_on_first_normal_boot(self):
         subprocess.run([str(self.binary), "initial-reset"], check=True)
@@ -62,7 +81,7 @@ class SplNandHostTests(unittest.TestCase):
 
     def test_rom_logo_stock_and_one_shot_charge(self):
         subprocess.run([str(self.binary), "logo"], check=True)
-        if image := os.getenv("EPASS_SRGNBOOT_IMAGE"):
+        if image := self.image():
             subprocess.run([self.binary, "logo", image], check=True)
 
     def test_real_spl_page_sequence(self):

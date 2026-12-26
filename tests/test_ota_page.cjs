@@ -14,8 +14,9 @@ async function trial(target, mode) {
     const replies = createInterface({input: child.stdout})[Symbol.asyncIterator]();
     const fields = {};
     const element = id => fields[id] ??= {files: [], value: ''};
-    const data = new Uint8Array(288);
+    const data = new Uint8Array(mode === 'large' ? 0x180001 : 288);
     data[0] = 0xe9;
+    if (mode === 'large') data.set(new TextEncoder().encode('EPN-LAY2'), 288);
     element('target').value = String(target);
     element('file').files = [{size: data.length, arrayBuffer: async () => data.buffer}];
     if (mode === 'combined') element('extraBoot').files = element('file').files;
@@ -25,6 +26,7 @@ async function trial(target, mode) {
     async function fetch(path, options) {
         if (path === '/v1/capabilities') return new Response('{"ota_fast_batch":1}');
         if (path === '/v1/bmc/firmware') {
+            assert.equal(options.method, 'GET');
             child.stdin.write(mode === 'previous' && !last ? 'seed\n' : 'status\n');
             last = JSON.parse((await replies.next()).value);
             ++firmwareQueries;
@@ -36,7 +38,8 @@ async function trial(target, mode) {
                 if (mode === 'unexpected') return new Response('{"staged":true,"committed":false}');
                 if (mode === 'unknown') return new Response('{}');
             }
-            return new Response(JSON.stringify({staged: Boolean(last.staged), committed: Boolean(last.committed)}));
+            const layout = mode === 'large' ? {bmc_layout: 2, bmc_slot_size: 0x1e0000, bmc_migration: 0} : {};
+            return new Response(JSON.stringify({...layout, staged: Boolean(last.staged), committed: Boolean(last.committed)}));
         }
         const action = path === '/v1/control' ? options.body :
             path === '/v1/status' ? 'status' : 'wire ' + Buffer.from(options.body).toString('hex');
@@ -95,6 +98,7 @@ async function trial(target, mode) {
             }
         }
         const bmc = target === 7;
+        if (bmc) assert.equal(firmwareQueries, 1);
         const early = mode === 'early';
         const query = mode === 'lost' || mode === 'stale';
         assert.deepEqual(commands, [...(mode === 'previous' ? ['ota-abort'] : []),
@@ -118,6 +122,7 @@ async function trial(target, mode) {
 (async () => {
     await trial(1, 'previous');
     await trial(7, 'combined');
+    await trial(7, 'large');
     await trial(5, 'verify');
     for (const mode of ['recheck', 'unexpected', 'unknown']) await trial(1, mode);
     for (const target of [1, 7]) for (const mode of ['normal', 'early', 'late', 'lost', 'stale'])

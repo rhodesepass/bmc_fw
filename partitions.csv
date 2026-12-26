@@ -4,7 +4,9 @@
 nvs,      data, nvs,     0x9000,  0x6000,
 otadata,  data, ota,     0xf000,  0x2000,
 phy_init, data, phy,     0x11000, 0x1000,
-ota_0,    app,  ota_0,   0x20000, 0x180000,
-ota_1,    app,  ota_1,   0x1A0000,0x180000,
-boot_logo,data, 0x41,    0x320000,0x80000,
-storage,  data, spiffs,  0x3A0000,0x60000,
+storage,  data, spiffs,  0x12000, 0x1D000,
+logo_meta,data, 0x42,    0x2F000, 0x1000,
+boot_logo,data, 0x41,    0x30000, 0x10000,
+# Keep ota_0 selected during migration while its old copy is still bootable.
+ota_1,    app,  ota_1,   0x40000, 0x1E0000,
+ota_0,    app,  ota_0,   0x220000,0x1E0000,

@@ -192,7 +192,7 @@ bootloader 与应用共享 16 字节 custom RTC 区域：两层恢复计数（�
 或重置 otadata、SPL 分区。后续仅修改应用时可继续使用现有 OTA。
 
 可在 BMC 项目根目录运行主机回归。指定 `EPASS_SRGNBOOT_IMAGE` 后，SPI 测试还会
-使用实际的首级文件验证普通与充电两种首页、Logo 校验和及备用副本。
+使用实际的首级文件验证普通、充电与救援首页，以及开机图分块读取和备用副本。
 
 ```sh
 uv run --project tools python -m unittest discover -s tests -p 'test_*.py'
@@ -213,11 +213,11 @@ Linux 可用 `epnbmc control 'bootinfo-set model=ArkEPassNext R0.6'` 修改该�
 
 ## srgncity 统一齿轮救援（有线 + 无线）
 
-Buildroot 先构建内置的 `uopbridge` 包，再将
-`images/uopbridge/d1s-recovery-spl.bin` 交给 BMC 嵌入。单独运行 `idf.py build` 时，
-默认读取 `../../buildroot-next/output/images/uopbridge/d1s-recovery-spl.bin`。若未生成则尝试从 `../uopbridge` 构建。也可用
-`-D EPASS_UOPBRIDGE_IMAGE=<文件>` 指定生成好的镜像，或用
-`-D EPASS_UOPBRIDGE_SOURCE=<目录>` 和 `-D EPASS_D1S_CROSS_COMPILE=<前缀>` 指定源码和工具链。
+新版 BMC 只嵌入一份 D1s 首级 `srgnboot.bin`。CMake 核对首级偏移
+`0x30` 的 `SC8S` 和偏移 `0x40` 的 `RVB1`，救援桥已压缩在首级内。
+普通、关机充电与齿轮救援共用这份程序，各自有独立的 BootInfo 和 eGON 校验和。
+默认高速 SPI 后端在进入原生 FEL 时暂停模拟 NAND，由 BootROM 自行进入 FEL。
+仅慢速 SPI 后端保留单独的 1 KiB FEL 跳板。
 
 进入统一齿轮救援态（关机/未就绪长按 5 秒、未完成 OTA、D1s 连续 3 次启动失败或 `rescue-bridge` 命令）时，BMC 通过 `BI01` 槽位向救援首级注入板级信息、BLE 标识与 `rescue_reason`/`boot_attempts`。D1s 绘制纯英文仿 BIOS 硬件/原因/恢复指引与黄色齿轮并枚举 `uopbridge` USB 桥，随后由 PG11 拉低 `BMC_TO_APP_IRQ`。此时 BMC 被动预置 `serve_fel = true`，保持 BLE 在线并广播 `RESCUE | PAIRABLE`。FEL 注入的桥也拉低该信号。BMC 在桥运行期间允许长按电源键 2 秒关机，BLE 配对短按和空闲关机计时沿用 BMC 齿轮救援状态。
 
@@ -248,28 +248,58 @@ uv run --project tools python tools/bmc_ota.py --address <BLE地址> bmc build/e
 `tools/bmc-terminal` 提供交互终端；可用 `BMC_ADDRESS` 指定设备，否则自动发现。
 `web/index.html` 是离线控制台，`web/ota.html` 是升级页面，使用方法见
 [网页说明](web/README.md)。初次安装通过 USB 写入 ESP 应用和启动布局。
-应用内嵌 srgnboot 和齿轮救援首级，随 ESP 应用的 A/B 槽一起切换。独立
+应用内嵌统一首级和触控固件，随 ESP 应用的 A/B 槽一起切换。独立
 构建默认读取 `../../buildroot-next/output/images/srgnboot.bin`，可用
 `-DEPASS_SRGNBOOT_IMAGE=/path/to/srgnboot.bin` 指定正常首级。同目录还须提供
 `ch32-touch.bin`。替换普通首级后增量构建会重新计算 BootInfo 版本摘要。
-显式指定的救援镜像优先于源码，显式指定的源码优先于默认预构建镜像。
+仅兼容旧 `SC8L` 首级时额外嵌入 `uopbridge/d1s-recovery-spl.bin`。
+可用 `-DEPASS_UOPBRIDGE_IMAGE=<文件>` 指定旧救援镜像，或用
+`-DEPASS_UOPBRIDGE_SOURCE=<目录>` 和 `-DEPASS_D1S_CROSS_COMPILE=<前缀>` 指定源码和工具链。
 
 ### 可替换的启动 Logo
 
 Wi-Fi 会话的 Bearer token 也适用于 `/v1/boot-logo`。GET 查询当前选择，PUT
-以原始请求体上传一个 gzip 成员，DELETE 恢复 srgnboot 内置的 BIOS 启动画面。三种请求返回
-`source`、压缩字节数和 CRC32、组合 eGON 长度和 checksum，以及本版可用容量。
+以原始请求体上传一个 gzip 成员，DELETE 恢复默认启动界面。三种请求返回
+`source`、压缩字节数和 CRC32、eGON 长度和 checksum，以及本版可用容量。
 压缩数据最多 65,536 字节；解压内容依次为 256 个小端 ARGB8888 调色板项
 和 480×480 个 C8 索引。BMC 在提交前遍历 DEFLATE 流核对实际展开长度；srgnboot
 解压时核对 gzip 校验、尺寸与调色板透明度，再将图居中放到面板上。
 
-ESP 的 `boot_logo` 区域位于 `0x320000..0x39ffff`，新设置先写另一个
-256 KiB 槽。BMC 校验 Flash 回读后最后提交带 CRC 的记录。旧布局中同一位置的
-`d1s_spl` 或空洞也可使用；IDF 会拒绝注册与其他分区重叠的空洞。
+新版 [4 MiB 分区表](partitions.csv) 在 `0x30000` 保存一份 64 KiB 开机图。
+`0x2f000` 的记录独占一个扇区。替换时先撤下旧图，回读校验通过后提交记录，
+中断时由首级绘制默认启动界面，无需另存一张图片。旧表仍使用 `0x320000..0x39ffff` 内的两个 256 KiB 槽，
+兼容同址的 `d1s_spl` 或未分配区域。IDF 会拒绝注册与其他分区重叠的空洞。
 
-设置时缓存组合 eGON 的长度、加和及所用固件标识。换版后，BMC 根据记录里的
-资产加和与新 srgnboot 头重新计算这两个数值。D1s BootROM 在 SPI0 上读取的
-前六个虚拟副本含已选 Logo，最后两个保留裸首级，由其绘制 BIOS 启动画面。齿轮救援仍读取独立救援镜像。
+在 `SC8S` 模式下，BootROM 的八个虚拟副本都只提供首级和 BootInfo。
+HTTP 返回的 eGON 长度和校验和只对应带 BootInfo 的普通首级，换图不再影响这两个字段。
+srgnboot 按需通过 SPI0 使用与 ROM 相同的 `0x13`、`0x0f`、`0x0b` 序列取图。
+行 `0x200` 的数据区以 `LOG1` 开头，后接两个小端 32 位字，依次为 gzip 字节数和
+CRC32。长度为零时使用默认启动界面。行 `0x201..0x220` 每行提供 2048 字节，末页空余位置为
+`0xff`。BMC 在读取元数据时选定图片，沿用 ROM 的预取缓存。最后一页传完、
+回到运行协议或重新启动时释放图片。读取中不能擦写所选图片。
+
+仅在上述图片行，`0x0b` 读出的前四字节用于逐页校验。字节 0、1 是整个
+2048 字节数据区 CRC32 的低 16 位，按小端存储并计入末页填充。字节 2 为零，
+兼容就绪轮询。字节 3 是 `0x80 | (行号 - 0x200)`。重读先重新选取元数据页，
+再检查长度及整图 CRC32 是否仍匹配。整图 CRC32 只覆盖有效的 gzip 字节。
+
+旧 `SC8L` 模式继续使用前六个带图副本和最后两个裸首级副本。
+两种模式共用同一份图片记录，更换首级时复核压缩内容的 CRC32。
+
+### BMC 分区升级
+
+新版 `storage` 从 `0x12000` 起共 29 个 4 KiB 页，用于擦身通信。
+`ota_1` 位于 `0x40000`，`ota_0` 位于 `0x220000`，各 1920 KiB。
+按子类型选槽。常规更新不改表，新版布局只接收带 `EPN-LAY2` 标识的正式镜像。
+手机端「设备 → 系统更新」使用独立的过渡固件和官方迁移清单。
+Buildroot 的 `package/epass-bmc-firmware/build.py migration` 单独构建该镜像，
+检查旧版引导程序和分区表、1536 KiB 上限及 `EPN-MIG2` 标识。
+只有该镜像包含 [迁移逻辑](main/bmc_migrate.c)。
+
+接入外电并等待擦身记录同步，手机会核对原设备、安装过渡固件、改表并安装整包。
+迁移保留 NVS 和当前有效的开机图。改写 `0x8000` 的单份分区表时断电可能无法启动。
+如无法继续且已进入原生 FEL，可在电脑网页端「工具 → 首次刷机」清空系统盘和 BMC 后重装。
+
 bootloader 和应用的 RTC 保留配置必须一致，见
 [恢复组件](bootloader_components/bmc_rescue/README.md)。
 

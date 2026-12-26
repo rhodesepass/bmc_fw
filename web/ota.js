@@ -1,7 +1,8 @@
 (() => {
   'use strict';
   const $ = id => document.getElementById(id), uuid = n => `6e4000${n.toString(16).padStart(2, '0')}-b5a3-f393-e0a9-e50e24dcca9e`;
-  const MAGIC = 0x31555042, limits = {1: 10<<20, 2: 28<<20, 3: 1<<20, 5: 32<<20, 7: 1536<<10};
+  const LEGACY_SLOT=0x180000, LARGE_SLOT=0x1e0000;
+  const MAGIC = 0x31555042, limits = {1: 10<<20, 2: 28<<20, 3: 1<<20, 5: 32<<20, 7: LARGE_SLOT};
   const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
   let device, chars, bleCipher = null, cleanupAuth = null, httpToken = null, busy = false, abortable = false, cancelled = false, completed = false, completedBmc = false;
   const connected = () => Boolean(httpToken || (device?.gatt.connected && bleCipher));
@@ -207,7 +208,38 @@
     }
     throw Error('HTTP 批次超时；尚未确认，设备可能仍在处理');
   }
-  async function load(file,target) { if(!Object.hasOwn(limits,target) || !file || file.size<1 || file.size>limits[target]) throw Error('请选择文件，且大小不得超过目标限制'); if(target===2 && file.size % (128<<10)) throw Error('rootfs UBI 镜像必须按 128 KiB 对齐'); const data=new Uint8Array(await file.arrayBuffer()); if(target===7 && (data.length<288 || data[0]!==0xe9)) throw Error('BMC 固件必须是至少 288 字节、以 E9 开头的 ESP raw app 镜像'); if(target===3 && !isOpenSbiFit(data)) throw Error('请选择独立的 opensbi.itb'); const hash=await sha256(data); return {data,hash}; }
+  async function load(file,target) {
+    if(!Object.hasOwn(limits,target) || !file || file.size<1 || file.size>limits[target]) throw Error('请选择文件，且大小不得超过目标限制');
+    if(target===2 && file.size % (128<<10)) throw Error('rootfs UBI 镜像必须按 128 KiB 对齐');
+    const data=new Uint8Array(await file.arrayBuffer());
+    if(data.length!==file.size) throw Error('文件读取不完整，请重新选择文件');
+    if(target===7) {
+      if(data.length<288 || data[0]!==0xe9) throw Error('BMC 固件必须是至少 288 字节、以 E9 开头的 ESP raw app 镜像');
+      const tag=bleDec.decode(data.subarray(288,296));
+      if(tag==='EPN-MIG2' || (data.length>LEGACY_SLOT && tag!=='EPN-LAY2'))
+        throw Error('BMC 固件与设备分区布局不兼容，已停止更新。');
+    }
+    if(target===3 && !isOpenSbiFit(data)) throw Error('请选择独立的 opensbi.itb');
+    const hash=await sha256(data);
+    return {data,hash};
+  }
+
+  async function checkBmcTarget(data) {
+    const reply=httpToken ? bleDec.decode(await request('/v1/bmc/firmware')) : await control('device-info');
+    const unknown='无法确认 BMC 分区布局，已停止更新。';
+    let info;
+    try { info=JSON.parse(reply); } catch { throw Error(unknown); }
+    if(!info || typeof info!=='object' || Array.isArray(info) ||
+       (Object.hasOwn(info,'bmc_migration') && info.bmc_migration!==0)) throw Error(unknown);
+    if(info.committed || info.reboot_pending) throw Error('BMC 已提交或暂存状态未知，请先核对设备状态');
+    // 旧版没有这两个字段。只缺一个字段不能确定布局。
+    const legacy=!Object.hasOwn(info,'bmc_layout') && !Object.hasOwn(info,'bmc_slot_size');
+    const layout=legacy ? 1 : info.bmc_layout, limit=legacy ? LEGACY_SLOT : info.bmc_slot_size;
+    if(!(layout===1 && limit===LEGACY_SLOT) && !(layout===2 && limit===LARGE_SLOT)) throw Error(unknown);
+    if(data.length>limit) throw Error('BMC 镜像超过设备的应用槽容量，已停止更新。');
+    if(layout===2 && bleDec.decode(data.subarray(288,296))!=='EPN-LAY2')
+      throw Error('BMC 固件与设备分区布局不兼容，已停止更新。');
+  }
   async function imageBatchLimit(target) {
     if(target===7) return 1;
     if(!httpToken || ![1,2,3,5].includes(target)) return 16;
@@ -340,6 +372,7 @@
       const bmc=images.find(entry=>entry.target===7), others=images.filter(entry=>entry.target!==7);
       const hex=Array.from(image.hash,b=>b.toString(16).padStart(2,'0')).join(''), expected=$('hash').value.trim().toLowerCase();
       if(expected && (!/^[0-9a-f]{64}$/.test(expected) || expected!==hex)) throw Error('预期 SHA256 与文件不符');
+      if(bmc) await checkBmcTarget(bmc.image.data);
       notice(`SHA256 ${hex} · 正在进入更新模式`);
       let session, nandCommand='ota';
       if(!bmc && target!==5 && await bmcStaged()) {

@@ -2,6 +2,7 @@
 #include "esp_app_desc.h"
 #ifdef EPASS_SRGN_VERSION
 #include "esp_ota_ops.h"
+#include "bmc_layout.h"
 #endif
 #include "esp_mac.h"
 #include "nvs.h"
@@ -90,8 +91,9 @@ esp_err_t bootinfo_init(void)
 #ifdef EPASS_SRGN_VERSION
     const esp_partition_t *slot = esp_ota_get_running_partition();
     int extra_len = snprintf(bootinfo_text + n, sizeof(bootinfo_text) - n,
-        "srgnboot_version=%s\nbmc_slot=%s\nbmc_build=%02x%02x%02x%02x%02x%02x%02x%02x\n",
-        EPASS_SRGN_VERSION, slot ? slot->label : "unknown", app->app_elf_sha256[0],
+        "srgnboot_version=%s\nbmc_slot=%s\nbmc_slot_size=%lu\nbmc_layout=%u\nbmc_build=%02x%02x%02x%02x%02x%02x%02x%02x\n",
+        EPASS_SRGN_VERSION, slot ? slot->label : "unknown", slot ? (unsigned long)slot->size : 0UL,
+        bmc_layout_id(), app->app_elf_sha256[0],
         app->app_elf_sha256[1], app->app_elf_sha256[2], app->app_elf_sha256[3],
         app->app_elf_sha256[4], app->app_elf_sha256[5], app->app_elf_sha256[6], app->app_elf_sha256[7]);
     if (extra_len < 0 || (size_t)extra_len >= sizeof(bootinfo_text) - n) return ESP_ERR_INVALID_SIZE;

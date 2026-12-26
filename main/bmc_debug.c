@@ -8,6 +8,7 @@
 #include "spl_nand.h"
 #include "app_ota.h"
 #include "bmc_ota.h"
+#include "bmc_layout.h"
 #include "bmc_link.h"
 #include "bmc_tcp.h"
 #include "bmc_files.h"
@@ -273,15 +274,33 @@ static esp_err_t run_command(uint32_t ble_owner, const char *request, char *resp
         int n = snprintf(response, capacity,
             "{\"device_id\":\"%02x%02x%02x%02x%02x%02x\",\"model\":\"%s\","
             "\"platform\":\"" EPASS_PLATFORM "\",\"bmc_version\":\"%s\","
+            "\"bmc_layout\":%u,\"bmc_slot_size\":%lu,\"bmc_migration\":%u,\"bmc_slot\":\"%s\","
             "\"capabilities\":{\"wifi\":true,\"wifi_ap_owned\":true,\"wifi_ap_channel\":true,\"files\":true,\"devinfo\":true,\"reload_assets\":true}}",
             mac[0], mac[1], mac[2], mac[3], mac[4], mac[5],
-            model, version);
+            model, version, bmc_layout_id(), (unsigned long)bmc_layout_slot_size(),
+            bmc_layout_bridge(), bmc_layout_slot());
         return n < 0 || (size_t)n >= capacity ? ESP_ERR_INVALID_SIZE : ESP_OK;
     }
     if (sleep_preparing && strcmp(request, "power-status")) {
         snprintf(response, capacity, "BMC entering deep sleep");
         return ESP_ERR_INVALID_STATE;
     }
+#ifdef EPASS_LAYOUT_MIGRATOR
+    if (!strcmp(request, "layout-status") || !strncmp(request, "layout-migrate ", 15)) {
+        bool query = !strcmp(request, "layout-status");
+        const char *status = query ? "pending" : "busy";
+        if (!ble_owner || ble_owner != ble_debug_connection_id()) return ESP_ERR_INVALID_STATE;
+        if (boot_decided && !self_ota_active && !app_ota_pending() && !app_ota_guard_uncertain() &&
+            !bmc_ota_staged() && !bmc_ota_committed() && !download_at && !bridge_at &&
+            !rescue_mode && !held && bmc_runtime_app_ready()) {
+            if (query) status = bmc_migration_idle() ? "idle" : "pending";
+            else status = bmc_migration_request(request + 15);
+            if (!strcmp(status, "restarting")) self_ota_active = true;
+        }
+        snprintf(response, capacity, "%s", status);
+        return ESP_OK;
+    }
+#endif
     esp_err_t err = ESP_OK;
     if (self_ota_active && (!strcmp(request, "ota-finish") || !strcmp(request, "ota-reboot") ||
                             !strcmp(request, "ota-abort"))) {
@@ -923,6 +942,12 @@ esp_err_t bmc_debug_init(bmc_boot_t boot)
     esp_log_set_vprintf(log_output);
     ESP_LOGI(TAG, "reset reason=%d; hardware UART reserved for APP", esp_reset_reason());
     ESP_RETURN_ON_ERROR(nvs_flash_init(), TAG, "NVS");
+#ifdef EPASS_LAYOUT_MIGRATOR
+    if (bmc_migration_resume() != ESP_OK) {
+        bmc_recovery_request_rescue();
+        return ESP_FAIL;
+    }
+#endif
     bmc_time_init();
     bmc_pass_init(false);
     nvs_handle_t nvs;
