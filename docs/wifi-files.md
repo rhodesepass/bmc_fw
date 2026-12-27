@@ -10,7 +10,21 @@
 
 板端应用先调用 `epnetwork_acquire`，完成后调用 `epnetwork_release`。`epnetwork_http_get` 通过 `net-get`、`net-result` 和 `net-read` 使用 C3 的明文 HTTP 客户端，最多取 4096 字节正文，投屏期间返回忙。文件管理、OTA 和投屏使用独立的 HTTP 服务端。固件禁用企业 Wi-Fi 和 HTTPS 客户端，ESP-TLS 选择自定义接口且不注册 TLS 后端，保留 PSA 密码算法用于 BLE 认证、会话加密及 Wi-Fi。
 
-应用 HTTPS 使用独立的 [net-tcp 通道](../main/bmc_tcp.c)。D1s 端 epnetwork 2 在本地 STA 租约内发送 `net-tcp open <token> <port> <host>`，得到 `tcp <id>`。后续命令使用 `net-tcp <id> status`、`send <hex>`、`pull <count>` 和 `close`。ID 是八位十六进制数。建连中或暂不可读写返回 `wait`，发送成功返回 `sent <字节数>`，读到数据返回 `data <hex>`，读到对端关闭返回 `eof`。单次写入最多 84 字节，读取最多 1920 字节。pull 的 SPI 成功回复由 @、两字节小端长度和原始数据组成，内核负责转换成 data 文本。TCP 活动后 250 毫秒内控制任务的 UART 等待缩短到一个 tick。一个本地 STA 会话同时持有一个连接，租约失效或空闲 30 秒后回收。投屏期间拒绝 TCP 请求。DNS、TCP 建连和关闭由 C3 工作任务处理，TLS、证书验证和 HTTP 解析全部由 D1s 应用负责。
+[net-tcp 通道](../main/bmc_tcp.c) 使用本地 STA 或 AP 的会话，C3 绑定该接口当前的 IPv4 地址。专用管理热点不开放应用 TCP。普通应用通过 D1s 的 epnetworkd 控制连接，服务持有物理令牌。旧命令 `open` 保持单流互斥。新版命令保留 `net-tcp` 前缀。
+
+| 参数 | 回复或行为 |
+| --- | --- |
+| `caps` | 协议版本、监听槽和活动流容量 |
+| `dial <token> <port> <host>` | 异步建连，返回 `tcp <id>` |
+| `listen <token> <request> <port>` | 异步绑定，返回 `tcp <id>`，随后用 status 确认 |
+| `<id> accept <request>` | 非阻塞接入，返回 `peer <id> <ip> <port>` 或 `wait` |
+| `<id> names` | 返回本地、远端的地址和端口 |
+| `poll <id>/<mask> ...` | 一次查询最多五项。掩码位 0 为读或接入，位 1 为写，结果位 2、3、4 分别为结束、错误、失效 |
+| `<id> status`、`send <hex>`、`pull <n>`、`close` | 连接状态、收发和释放。发送最多 84 字节，拉取最多 1920 字节 |
+
+句柄和请求号均为八位十六进制数。监听与接入按请求号去重。SPI 的 pull 成功回复由 @、两字节小端长度和原始数据组成，内核转换成 data 文本。网络错误码用 Linux 数值传输。解析域名、建连、监听初始化和关闭由工作任务执行。网络代次改变或 30 秒没有访问时回收，批量轮询也算访问。副屏和升级占用时仍允许关闭对象。D1s 应用处理 TLS、证书校验和 HTTP 解析。
+
+`net-session` 返回模式、就绪状态、标志和代次。标志 1、2、4、8 分别表示本地持有、手机借用、飞行模式和副屏或升级占用。手机发现 `wifi_share` 后通过加密 BLE 用 `wifi-use <token>` 和 `wifi-return` 借还本地会话。只有用户同意临时切网后才发 `wifi-ap-take <token>`，旧令牌不能抢占新网络。手机专用热点最多接入一台终端，本地热点最多两台。
 
 ## 文件管理的条件提交
 
@@ -182,7 +196,7 @@ CORS 本身不会绕过混合内容限制；不支持的浏览器继续使用 US
 R0.5 的 BLE 文件读取会在同一蓝牙连接中保留回复缓冲，手机启动热点后还要为
 Wi-Fi 收发、TCP 和 HTTP 留出连续内存。关闭 `CONFIG_ESP_WIFI_RX_IRAM_OPT` 和
 `CONFIG_LWIP_IRAM_OPTIMIZATION`，让更多片上 RAM 可供堆分配。5 个静态接收缓冲
-配合 4 帧 RX BA 窗口，TCP 接收窗口为 7200 字节。保持 TX A-MPDU 关闭。
+配合 4 帧 RX BA 窗口，TCP 接收窗口为 2880 字节，接收邮箱容纳 8 项。保持 TX A-MPDU 关闭。
 调整这些参数时应在蓝牙连接期间先读取软件
 清单，再经热点提交一份 .eppk 软件包，同时检查 Wi-Fi 状态的 `heap_free`、`heap_largest`
 和 `file_io`。仅验证热点能完成 DHCP 无法覆盖 HTTP 请求所需的内存。
@@ -221,7 +235,7 @@ read 出错或请求断流时关闭连接，不把尚未读取的数据误当作
 每个 write 的 fdatasync 语义不变。
 客户端 put/get 每批最多传 16 块；长路径会按请求长度限制自动缩小读取批次。
 
-ESP32-C3 的 lwIP 默认 TCP 发送缓冲为 4320 字节（3 × 1440 字节 MSS）。
+ESP32-C3 的 lwIP 默认 TCP 发送缓冲为 2880 字节（2 × 1440 字节 MSS）。
 限制每个连接排队等待确认的数据量，为 BLE 与 Wi-Fi 并行工作时的收发缓冲留出内存。
 单个批次可以跨多次 TCP 发送。若调整此值，需在保持 BLE 连接时连续下载大文件，
 同时核对文件哈希和传输前后的 `file_io` 计数。客户端的重试可能掩盖发送超时。

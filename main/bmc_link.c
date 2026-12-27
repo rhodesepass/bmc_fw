@@ -82,6 +82,7 @@ static uint8_t sta_disconnect_reason;
 static const char *sta_phase = "join";
 static uint32_t generation = 1;
 static uint32_t ap_owner, ap_owner_epoch;
+static uint32_t borrower;
 static bool owner_missing, local_owner;
 static TickType_t owner_missing_since;
 /* Protected by commands. A failed driver stop outlives the invalidated lease. */
@@ -112,6 +113,7 @@ void bmc_link_invalidate(void)
     uint32_t old = generation;
     active = ready = false;
     ap_owner = 0;
+    borrower = 0;
     local_owner = false;
     owner_missing = false;
     if (!++generation) ++generation;
@@ -1784,10 +1786,11 @@ static esp_err_t start_link(void *opaque)
 static void status_json(char *response, size_t capacity)
 {
     char escaped[193], name[33], address[16], secret[33], password[17];
-    bool enabled, usable, ap;
+    bool enabled, usable, ap, local;
     esp_err_t error;
     portENTER_CRITICAL(&state_lock);
     enabled = active; usable = ready; ap = ap_mode; error = last_error;
+    local = active && local_owner;
     uint32_t managed_epoch = managed_epoch_locked();
     const char *phase = sta_phase;
     unsigned reason = sta_disconnect_reason;
@@ -1805,19 +1808,19 @@ static void status_json(char *response, size_t capacity)
     if (enabled && !ap && !usable)
         snprintf(sta_diag, sizeof(sta_diag), ",\"sta_phase\":\"%s\",\"disconnect_reason\":%u", phase, reason);
     int used = snprintf(response, capacity,
-        "{\"mode\":\"%s\",\"state\":\"%s\",\"ssid\":\"%s\",\"ip\":\"%s\",\"url\":\"%s%s\",\"token\":\"%s\",\"ap_password\":\"%s\",\"error\":%d,\"managed_epoch\":\"%08lx\"%s,\"heap_free\":%lu,\"heap_largest\":%lu,\"file_io\":[%lu,\"%s\",%d,%d,%u]}",
+        "{\"mode\":\"%s\",\"state\":\"%s\",\"ssid\":\"%s\",\"ip\":\"%s\",\"url\":\"%s%s\",\"token\":\"%s\",\"ap_password\":\"%s\",\"error\":%d,\"local\":%s,\"managed_epoch\":\"%08lx\"%s,\"heap_free\":%lu,\"heap_largest\":%lu,\"file_io\":[%lu,\"%s\",%d,%d,%u]}",
         enabled ? (ap ? "ap" : "sta") : "off", !enabled ? "off" : usable ? "ready" : error ? "error" : "connecting",
         escaped, usable ? address : "", usable ? "http://" : "", usable ? address : "",
-        usable ? secret : "", enabled && ap ? password : "", (int)error, (unsigned long)managed_epoch, sta_diag,
+        usable ? secret : "", enabled && ap ? password : "", (int)error, local ? "true" : "false", (unsigned long)managed_epoch, sta_diag,
         (unsigned long)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
         (unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
         (unsigned long)files.count, files.stage, files.code, files.socket_errno, (unsigned)files.remaining);
     if (used < 0 || (size_t)used >= capacity) {
         snprintf(response, capacity,
-            "{\"mode\":\"%s\",\"state\":\"%s\",\"ssid\":\"%s\",\"ip\":\"%s\",\"url\":\"%s%s\",\"token\":\"%s\",\"ap_password\":\"%s\",\"error\":%d,\"managed_epoch\":\"%08lx\"}",
+            "{\"mode\":\"%s\",\"state\":\"%s\",\"ssid\":\"%s\",\"ip\":\"%s\",\"url\":\"%s%s\",\"token\":\"%s\",\"ap_password\":\"%s\",\"error\":%d,\"local\":%s,\"managed_epoch\":\"%08lx\"}",
             enabled ? (ap ? "ap" : "sta") : "off", !enabled ? "off" : usable ? "ready" : error ? "error" : "connecting",
             escaped, usable ? address : "", usable ? "http://" : "", usable ? address : "",
-            usable ? secret : "", enabled && ap ? password : "", (int)error, (unsigned long)managed_epoch);
+            usable ? secret : "", enabled && ap ? password : "", (int)error, local ? "true" : "false", (unsigned long)managed_epoch);
     }
 }
 
@@ -1842,6 +1845,7 @@ void bmc_link_poll_owner(uint32_t connected)
 {
     TickType_t now = xTaskGetTickCount();
     portENTER_CRITICAL(&state_lock);
+    if (borrower != connected) borrower = 0;
     bool matches = ap_owner && active && ap_mode && ap_owner_epoch == generation;
     if (!matches || connected == ap_owner) {
         owner_missing = false;
@@ -1880,7 +1884,8 @@ esp_err_t bmc_link_ble_command(uint32_t owner, const char *cmd, char *response, 
         else if (!strcmp(channel, "11")) preferred_channel = 11;
         else return ESP_ERR_INVALID_ARG;
     }
-    bool acquire = preferred_channel || !strcmp(cmd, "wifi-ap-owned");
+    bool takeover = !strncmp(cmd, "wifi-ap-take ", 13);
+    bool acquire = preferred_channel || !strcmp(cmd, "wifi-ap-owned") || takeover;
     bool release = !strcmp(cmd, "wifi-stop-owned");
     if ((acquire || release) && !owner) return ESP_ERR_INVALID_ARG;
     if (!commands) commands = xSemaphoreCreateMutex();
@@ -1889,10 +1894,36 @@ esp_err_t bmc_link_ble_command(uint32_t owner, const char *cmd, char *response, 
     esp_err_t err = ESP_OK;
     bool local = !strcmp(cmd, "net-ap") || !strncmp(cmd, "net-sta ", 8);
     if (!strcmp(cmd, "wifi-status")) goto done;
+    if (owner && (!strncmp(cmd, "wifi-use ", 9) || !strcmp(cmd, "wifi-return"))) {
+        portENTER_CRITICAL(&state_lock);
+        if (!strcmp(cmd, "wifi-return")) {
+            if (borrower == owner) borrower = 0;
+        } else if (active && ready && local_owner && !strcmp(token, cmd + 9) &&
+                   (!borrower || borrower == owner)) {
+            borrower = owner;
+        } else err = ESP_ERR_INVALID_STATE;
+        portEXIT_CRITICAL(&state_lock);
+        goto done;
+    }
+    if (takeover) {
+        portENTER_CRITICAL(&state_lock);
+        bool matches = active && local_owner && !strcmp(token, cmd + 13) &&
+                       (!borrower || borrower == owner);
+        portEXIT_CRITICAL(&state_lock);
+        if (!matches || bmc_files_stream_session()) { err = ESP_ERR_INVALID_STATE; goto done; }
+        err = stop_link();
+        if (err != ESP_OK) goto done;
+    }
     if (!strncmp(cmd, "net-drop ", 9)) {
         portENTER_CRITICAL(&state_lock);
         bool mine = active && local_owner && !strcmp(token, cmd + 9);
+        bool in_use = mine && borrower && ready;
         portEXIT_CRITICAL(&state_lock);
+        if (in_use) {
+            snprintf(response, capacity, "error %d", EBUSY);
+            xSemaphoreGive(commands);
+            return ESP_ERR_INVALID_STATE;
+        }
         if (mine) err = stop_link();
         if (err == ESP_OK) snprintf(response, capacity, "ok");
         else snprintf(response, capacity, "error %d", EIO);
@@ -1951,7 +1982,8 @@ esp_err_t bmc_link_ble_command(uint32_t owner, const char *cmd, char *response, 
             args.config.ap.ssid_len = strlen((char *)args.config.ap.ssid);
         }
         args.config.ap.authmode = WIFI_AUTH_WPA2_PSK;
-        args.config.ap.max_connection = 1;
+        /* 本地服务可同时接电脑和手机，BLE 管理专用热点仍限一台终端。 */
+        args.config.ap.max_connection = local ? 2 : 1;
     } else if (local || !strncmp(cmd, "wifi-sta ", 9)) {
         char network[65], password[127], extra;
         if (sscanf(cmd + (local ? 8 : 9), "%64s %126s %c", network, password, &extra) != 2 ||
@@ -2027,14 +2059,15 @@ static void network_info(char *response, size_t capacity)
     unsigned mode = active ? ap_mode ? 1 : 2 : 0;
     unsigned state = active ? ready ? 2 : last_error ? 3 : 1 : 0;
     int error = last_error;
+    unsigned epoch = generation;
     encode_hex((const uint8_t *)ssid, mode ? strlen(ssid) : 0, name);
     snprintf(address, sizeof(address), "%s%s", ready ? "http://" : "", ready ? ip : "-");
     memcpy(secret, token, sizeof(secret));
     memcpy(password, ap_password, sizeof(password));
     portEXIT_CRITICAL(&state_lock);
-    snprintf(response, capacity, "wifi %u %u %d %s %s %s %s", mode, state, error,
+    snprintf(response, capacity, "wifi %u %u %d %s %s %s %s %u", mode, state, error,
              *name ? name : "-", address, state == 2 ? secret : "-",
-             mode == 1 ? password : "-");
+             mode == 1 ? password : "-", epoch);
 }
 
 static bool private_address(const char *address)
@@ -2130,6 +2163,19 @@ static esp_err_t scan_under_power(void *opaque)
 
 esp_err_t bmc_link_network_command(const char *cmd, char *response, size_t capacity)
 {
+    bool reserved = bmc_debug_network_reserved() || bmc_files_stream_session();
+    if (!strcmp(cmd, "net-session")) {
+        portENTER_CRITICAL(&state_lock);
+        unsigned mode = !active ? 0 : ap_mode ? 1 : 2;
+        unsigned state = !active ? 0 : ready ? 2 : last_error ? 3 : 1;
+        unsigned flags = (local_owner ? 1u : 0) | (borrower ? 2u : 0);
+        unsigned epoch = generation;
+        portEXIT_CRITICAL(&state_lock);
+        if (bmc_flight_mode()) flags |= 4;
+        if (reserved) flags |= 8;
+        snprintf(response, capacity, "session %u %u %u %u", mode, state, flags, epoch);
+        return ESP_OK;
+    }
     if (!strcmp(cmd, "net-radio")) {
         unsigned flags = ble_debug_radio_flags();
         char local[33] = "";
@@ -2139,6 +2185,11 @@ esp_err_t bmc_link_network_command(const char *cmd, char *response, size_t capac
         portEXIT_CRITICAL(&state_lock);
         if (bmc_flight_mode()) flags |= 16u;
         snprintf(response, capacity, "radio %u %s", flags, *local ? local : "-");
+        return ESP_OK;
+    }
+    if (reserved && (!strcmp(cmd, "net-ap") || !strncmp(cmd, "net-sta ", 8) ||
+                     !strcmp(cmd, "net-scan") || !strncmp(cmd, "net-get ", 8))) {
+        snprintf(response, capacity, "error %d", EBUSY);
         return ESP_OK;
     }
     if (!strcmp(cmd, "net-ap") || !strncmp(cmd, "net-sta ", 8) || !strncmp(cmd, "net-drop ", 9)) {
@@ -2159,7 +2210,9 @@ esp_err_t bmc_link_network_command(const char *cmd, char *response, size_t capac
     portENTER_CRITICAL(&state_lock);
     bool on = active, ap = ap_mode, connected = ready;
     char lease[33] = {0};
-    if (active && ready && local_owner && !ap_mode) memcpy(lease, token, sizeof(lease));
+    char local_ip[sizeof(ip)];
+    memcpy(local_ip, ip, sizeof(ip));
+    if (active && ready && local_owner) memcpy(lease, token, sizeof(lease));
     uint32_t epoch = generation;
     portEXIT_CRITICAL(&state_lock);
     if (!strcmp(cmd, "net-flight 1") || !strcmp(cmd, "net-flight 0")) {
@@ -2174,8 +2227,9 @@ esp_err_t bmc_link_network_command(const char *cmd, char *response, size_t capac
     } else if (bmc_flight_mode()) {
         snprintf(response, capacity, "error %d", EPERM);
     } else if (!strncmp(cmd, "net-tcp ", 8)) {
-        if (bmc_files_stream_session()) snprintf(response, capacity, "error %d", EBUSY);
-        else bmc_tcp_command(cmd + 8, response, capacity, epoch, lease);
+        if (reserved && !(strlen(cmd) == 22 && !strcmp(cmd + 16, " close")))
+            snprintf(response, capacity, "error %d", EBUSY);
+        else bmc_tcp_command(cmd + 8, response, capacity, epoch, lease, local_ip);
     } else if (!strcmp(cmd, "net-scan")) {
         struct network_scan request = {response, capacity, !on};
         if ((on && (ap || !connected)) || bmc_files_stream_session())

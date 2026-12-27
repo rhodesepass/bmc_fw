@@ -162,9 +162,12 @@ static inline esp_err_t esp_wifi_set_bandwidth(int iface, int bandwidth)
     ++ap_bandwidth_calls;
     return ap_bandwidth_error;
 }
-static unsigned ap_channel;
+static unsigned ap_channel, ap_limit;
 static inline esp_err_t esp_wifi_set_config(int mode,const wifi_config_t *config) {
-    if (mode == WIFI_IF_AP) ap_channel = config->ap.channel;
+    if (mode == WIFI_IF_AP) {
+        ap_channel = config->ap.channel;
+        ap_limit = config->ap.max_connection;
+    }
     else {
         assert(config->sta.scan_method == WIFI_ALL_CHANNEL_SCAN);
         assert(config->sta.sort_method == WIFI_CONNECT_AP_BY_SIGNAL && config->sta.failure_retry_cnt == 2);

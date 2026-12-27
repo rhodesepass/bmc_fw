@@ -632,7 +632,7 @@ static void test_owned_hotspot(void)
     assert(bmc_link_ble_command(7,"wifi-ap-owned 0",response,sizeof(response))==ESP_ERR_INVALID_ARG);
     assert(bmc_link_ble_command(7,"wifi-ap-owned 6 ",response,sizeof(response))==ESP_ERR_INVALID_ARG);
     assert(bmc_link_ble_command(7,"wifi-ap-owned 11",response,sizeof(response))==ESP_OK);
-    assert(ap_channel == 11);
+    assert(ap_channel == 11 && ap_limit == 1);
     fake_ip=1;
     event(NULL,WIFI_EVENT,WIFI_EVENT_AP_START,NULL);
     assert(ready && !strcmp(ssid,"ePass-0223456789ab") && ap_key_commits==1);
@@ -1114,7 +1114,7 @@ int main(int argc, char **argv)
     puts("actual HTTP handlers, Wi-Fi events, lazy init, cleanup and token lifecycle passed");
     test_owned_hotspot();
     assert(bmc_link_command("net-ap", response, sizeof(response)) == ESP_OK);
-    assert(local_owner && active && !strncmp(response, "lease ", 6));
+    assert(local_owner && active && ap_limit == 2 && !strncmp(response, "lease ", 6));
     char drop[48];
     snprintf(drop, sizeof(drop), "net-drop %.32s", response + 6);
     assert(bmc_link_ble_command(1, "wifi-ap-owned", response, sizeof(response)) == ESP_ERR_INVALID_STATE);
@@ -1123,7 +1123,25 @@ int main(int argc, char **argv)
     assert(bmc_link_command(drop, response, sizeof(response)) == ESP_OK && !active);
     assert(bmc_link_command("net-sta 6162 -", response, sizeof(response)) == ESP_OK && !ap_mode);
     assert(bmc_link_command(drop, response, sizeof(response)) == ESP_OK && active);
+    publish_address("192.168.1.42", false);
+    assert(bmc_link_ble_command(7, "wifi-ap-owned", response, sizeof(response)) == ESP_ERR_INVALID_STATE);
+    assert(active && ready && local_owner && !ap_mode);
+    assert(bmc_link_ble_command(7, "wifi-use stale", response, sizeof(response)) == ESP_ERR_INVALID_STATE);
+    char use[64];
+    snprintf(use, sizeof(use), "wifi-use %s", token);
+    assert(bmc_link_ble_command(7, use, response, sizeof(response)) == ESP_OK);
+    assert(strstr(response, "\"local\":true"));
     snprintf(drop, sizeof(drop), "net-drop %s", token);
-    assert(bmc_link_command(drop, response, sizeof(response)) == ESP_OK && !active);
+    assert(bmc_link_command(drop, response, sizeof(response)) == ESP_ERR_INVALID_STATE && active);
+    assert(bmc_link_ble_command(8, "wifi-return", response, sizeof(response)) == ESP_OK && borrower == 7);
+    bmc_link_poll_owner(0);
+    assert(!borrower && active);
+    assert(bmc_link_ble_command(7, "wifi-ap-take stale", response, sizeof(response)) == ESP_ERR_INVALID_STATE);
+    assert(active && !ap_mode);
+    snprintf(use, sizeof(use), "wifi-ap-take %s", token);
+    fake_stream_session = 0;
+    assert(bmc_link_ble_command(7, use, response, sizeof(response)) == ESP_OK && ap_mode && ap_owner == 7);
+    assert(bmc_link_command(drop, response, sizeof(response)) == ESP_OK && active);
+    assert(bmc_link_ble_command(7, "wifi-stop-owned", response, sizeof(response)) == ESP_OK && !active);
     return 0;
 }

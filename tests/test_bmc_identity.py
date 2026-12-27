@@ -68,6 +68,6 @@ int main(void) {
         self.assertNotIn('board', result)
         self.assertNotIn('panel', result)
         self.assertEqual(result['bmc_version'], 'version"\\\n')
-        self.assertEqual(result['capabilities'], dict(wifi=True, wifi_ap_owned=True, wifi_ap_channel=True, files=True, devinfo=True, reload_assets=True))
+        self.assertEqual(result['capabilities'], dict(wifi=True, wifi_ap_owned=True, wifi_ap_channel=True, wifi_share=True, files=True, devinfo=True, reload_assets=True))
         self.assertNotIn('sd_mounted', result)
         self.assertNotIn('linux_online', result)

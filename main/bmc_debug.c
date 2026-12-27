@@ -276,7 +276,7 @@ static esp_err_t run_command(uint32_t ble_owner, const char *request, char *resp
             "{\"device_id\":\"%02x%02x%02x%02x%02x%02x\",\"model\":\"%s\","
             "\"platform\":\"" EPASS_PLATFORM "\",\"bmc_version\":\"%s\","
             "\"bmc_layout\":%u,\"bmc_slot_size\":%lu,\"bmc_migration\":%u,\"bmc_slot\":\"%s\","
-            "\"capabilities\":{\"wifi\":true,\"wifi_ap_owned\":true,\"wifi_ap_channel\":true,\"files\":true,\"devinfo\":true,\"reload_assets\":true}}",
+            "\"capabilities\":{\"wifi\":true,\"wifi_ap_owned\":true,\"wifi_ap_channel\":true,\"wifi_share\":true,\"files\":true,\"devinfo\":true,\"reload_assets\":true}}",
             mac[0], mac[1], mac[2], mac[3], mac[4], mac[5],
             model, version, bmc_layout_id(), (unsigned long)bmc_layout_slot_size(),
             bmc_layout_bridge(), bmc_layout_slot());
@@ -649,6 +649,12 @@ void bmc_debug_self_ota_end(void)
     xSemaphoreTake(control_lock, portMAX_DELAY);
     self_ota_active = false;
     xSemaphoreGive(control_lock);
+}
+
+/* SPI 的网络请求在 control_lock 内执行，不能再次申请此锁。 */
+bool bmc_debug_network_reserved(void)
+{
+    return self_ota_active || app_ota_pending() || bmc_ota_committed() || bmc_ota_staged();
 }
 
 esp_err_t bmc_debug_link_command(const char *request, char *response, size_t capacity,
