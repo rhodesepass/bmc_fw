@@ -18,9 +18,9 @@ spec.loader.exec_module(ota)
 class ProtocolTests(unittest.TestCase):
     def test_bmc_image_and_stage_boundaries(self):
         self.assertEqual(ota.TARGETS['bmc'], 7)
-        for size in (288, 0x180000):
+        for size in (288, 0x180000, 0x1e0000):
             ota.validate_image(b'\xe9' + bytes(size - 1), 7)
-        for data in (b'', b'\xe9' + bytes(286), bytes(288), b'\xe9' + bytes(0x180000)):
+        for data in (b'', b'\xe9' + bytes(286), bytes(288), b'\xe9' + bytes(0x1e0000)):
             with self.assertRaises(ValueError):
                 ota.validate_image(data, 7)
         self.assertEqual(ota.status(struct.pack('<8I', ota.MAGIC, 1, 1, 288, 288, 4, 0, 3))['stage'], 3)
@@ -143,11 +143,35 @@ class UploadTests(unittest.IsolatedAsyncioTestCase):
 
 
 class TransactionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_bmc_preflight_rejects_before_maintenance_or_upload(self):
+        small = b"\xe9" + bytes(287)
+        tagged = small + b"EPN-LAY2"
+        large = tagged.ljust(0x180001, b"\xff")
+        known = {"bmc_layout": 2, "bmc_slot_size": 0x1e0000}
+        for info, data in (({}, large), (known, small), (known, small + b"EPN-MIG2"),
+                           (dict(known, bmc_migration=1), tagged), (dict(known, bmc_layout=0), tagged),
+                           (dict(known, bmc_slot_size=0x180000), tagged), ({"bmc_layout": 2}, large)):
+            with self.subTest(info=info, size=len(data)):
+                ble = ota.Uploader(None)
+                ble.control = AsyncMock(return_value=ota.json.dumps(info))
+                with self.assertRaises(ValueError):
+                    await ota.update_transaction(ble, types.SimpleNamespace(boot=False), [(data,7),(b'fit',1)])
+                ble.control.assert_awaited_once_with("device-info")
+                http = ota.HttpUploader("http://127.0.0.1", "test")
+                self.addCleanup(http.close)
+                http.request = AsyncMock(return_value=ota.json.dumps(info).encode())
+                with self.assertRaises(ValueError):
+                    await ota.update_transaction(http, types.SimpleNamespace(boot=False), [(data,7),(b'fit',1)])
+                http.request.assert_awaited_once_with("GET","/v1/bmc/firmware")
+        for info, data in (({}, small), ({}, tagged), (known, large)):
+            ota.esp.validate_reported_target(data, info)
+
     async def test_bmc_mixed_transaction_order_and_failure(self):
         for targets in ((7,), (1, 3, 7)):
             for fail_target in (None, *targets, 'ota-finish'):
                 events = []
                 class Updater:
+                    check_bmc = AsyncMock()
                     async def control(self, command):
                         events.append(command)
                         if command == fail_target:
@@ -218,6 +242,8 @@ class TransactionTests(unittest.IsolatedAsyncioTestCase):
             self.addCleanup(uploader.close)
             events = []
             async def request(method, path, body=None):
+                if path == '/v1/bmc/firmware':
+                    return b'{}'
                 self.assertEqual(path, '/v1/control')
                 events.append(body.decode())
                 return b'OK ota-bmc: ESP_OK combine=1' if capable else b'OK ota-bmc: ESP_OK'
@@ -408,6 +434,7 @@ const sealS2c=async(id,pt)=>{const q=++s2cSeq[id], s=le32(q), iv=cat(new Uint8Ar
 const openC2s=async(id,raw)=>{const p=new Uint8Array(raw.buffer||raw,raw.byteOffset||0,raw.byteLength), q=new DataView(p.buffer,p.byteOffset,4).getUint32(0,true);assert.equal(q,++c2sSeq[id]);const s=le32(q), iv=cat(new Uint8Array([0,id,0,0]),srvSalt,s), aad=cat(new Uint8Array([0,id]),s);return new Uint8Array(await wc.subtle.decrypt({name:'AES-GCM',iv,additionalData:aad,tagLength:128},srvC2s,p.subarray(4)));};
 const emitAuth=b=>{authReply=b;for(const fn of authListeners)fn({target:{value:new DataView(b.buffer,b.byteOffset,b.byteLength)}});};
 let s=[0x31555042,0,0,0,0,0,0,2], assembly=Buffer.alloc(0), active=null, events=[], response='';
+let deviceInfo={bmc_layout:2,bmc_slot_size:0x1e0000,bmc_migration:0};
 const characteristics={
 10:{
   addEventListener:(t,fn)=>{if(t==='characteristicvaluechanged')authListeners.push(fn);},
@@ -421,7 +448,13 @@ const characteristics={
     else if(op===0x24){const peer=await wc.subtle.importKey('raw',hs.pkC,{name:'ECDH',namedCurve:'P-256'},false,[]);const z=new Uint8Array(await wc.subtle.deriveBits({name:'ECDH',public:peer},hs.kp.privateKey,256));const okm=await hkdf256(cat(hs.nc,hs.ns),z,cat(enc.encode('epass-ble-pair-v1'),new Uint8Array([hs.mode]),devMac,hs.pkC,hs.pkS),100);srvC2s=await wc.subtle.importKey('raw',okm.subarray(32,48),'AES-GCM',false,['decrypt']);srvS2c=await wc.subtle.importKey('raw',okm.subarray(48,64),'AES-GCM',false,['encrypt']);const kConf=okm.subarray(64,96);srvSalt=okm.subarray(96,100);const tagS=(await hmac256(kConf,cat(enc.encode('PAIR-S2C'),bondId,hs.nc,hs.ns))).subarray(0,16);emitAuth(cat(new Uint8Array([0x25,0]),bondId,tagS));}
   }
 },
-4:{writeValueWithResponse:async data=>{const cmd=dec.decode(await openC2s(4,data));response=cmd==='ota-status'?'OK bmc_staged=0 bmc_committed=0':'OK '+cmd;events.push(cmd);if(cmd==='ota')s=[0x31555042,0,0,0,0,0,0,2];ctrlSealed=await sealS2c(4,enc.encode(response));},readValue:async()=>new DataView(ctrlSealed.buffer,ctrlSealed.byteOffset,ctrlSealed.byteLength)},
+4:{writeValueWithResponse:async data=>{
+  const cmd=dec.decode(await openC2s(4,data));
+  response='OK '+(cmd==='device-info'?JSON.stringify(deviceInfo):cmd==='ota-status'?'bmc_staged=0 bmc_committed=0':cmd);
+  events.push(cmd);
+  if(cmd==='ota' || cmd==='ota-bmc')s=[0x31555042,0,0,0,0,0,0,cmd==='ota'?2:3];
+  ctrlSealed=await sealS2c(4,enc.encode(response));
+},readValue:async()=>new DataView(ctrlSealed.buffer,ctrlSealed.byteOffset,ctrlSealed.byteLength)},
 7:{readValue:async()=>{const b=new ArrayBuffer(32),v=new DataView(b);s.forEach((n,i)=>v.setUint32(i*4,n,true));const out=await sealS2c(7,new Uint8Array(b));return new DataView(out.buffer,out.byteOffset,out.byteLength);}},
 6:{writeValueWithResponse:async fragment=>{
   const plain=await openC2s(6,fragment);
@@ -438,7 +471,28 @@ const storage=new Map(), localStorage={getItem:k=>storage.get(k)??null,setItem:(
 const device={addEventListener:()=>{},gatt:{connected:true,connect:async()=>({getPrimaryService:async()=>({getCharacteristic:async uuid=>characteristics[parseInt(uuid.slice(6,8),16)]})})}};
 const context={document:{getElementById:el},navigator:{bluetooth:{requestDevice:async()=>device}},crypto:wc,Map,localStorage,TextEncoder,TextDecoder,DataView,Uint8Array,Uint32Array,Set,Date,Error,Promise,Number,Array,setTimeout:fn=>{fn();},clearTimeout:()=>{},window:{addEventListener:()=>{}}};
 vm.createContext(context);vm.runInContext(fs.readFileSync(process.argv[1],'utf8'),context);
-(async()=>{await el('connect').onclick();await el('start').onclick();assert.deepEqual(events,['ota-status','ota','END 1','END 2','ota-status','ota-finish']);assert.equal(el('boot').disabled,false);assert(el('notice').textContent.includes('已提交'));events=[];el('extraRootfs').files=[];el('target').value='6';el('file').files=[bytesFile(Buffer.from('CH32'))];await el('start').onclick();assert.deepEqual(events,[]);assert(el('notice').textContent.includes('更新未完成'));})().catch(e=>{console.error(e);process.exitCode=1;});
+(async()=>{
+  await el('connect').onclick();await el('start').onclick();
+  assert.deepEqual(events,['ota-status','ota','END 1','END 2','ota-status','ota-finish']);
+  assert.equal(el('boot').disabled,false);assert(el('notice').textContent.includes('已提交'));
+  events=[];el('extraRootfs').files=[];el('target').value='6';el('file').files=[bytesFile(Buffer.from('CH32'))];
+  await el('start').onclick();assert.deepEqual(events,[]);assert(el('notice').textContent.includes('更新未完成'));
+  const app=Buffer.alloc(512);app[0]=0xe9;
+  el('target').value='1';el('file').files=[bytesFile(Buffer.from('boot'))];el('extraBmc').files=[bytesFile(app)];
+  await el('start').onclick();
+  assert.deepEqual(events,['device-info']);assert(el('notice').textContent.includes('不兼容'));
+  events=[];app.write('EPN-MIG2',288);await el('start').onclick();
+  assert.deepEqual(events,[]);assert(el('notice').textContent.includes('不兼容'));
+  app.write('EPN-LAY2',288);await el('start').onclick();
+  assert.deepEqual(events,['device-info','ota-bmc','END 7','ota','END 1','ota-finish']);
+  for(const info of [{bmc_layout:1},{bmc_layout:0,bmc_slot_size:0x180000},{...deviceInfo,bmc_migration:1}]) {
+    deviceInfo=info;events=[];await el('start').onclick();
+    assert.deepEqual(events,['device-info']);assert.equal(el('boot').disabled,true);
+  }
+  events=[];deviceInfo={};app.fill(0,288);el('target').value='7';el('extraBmc').files=[];el('file').files=[bytesFile(app)];
+  await el('start').onclick();
+  assert.deepEqual(events,['device-info','ota-bmc','END 7','ota-finish']);
+})().catch(e=>{console.error(e);process.exitCode=1;});
 """
         result = subprocess.run(['node', '-e', script, str(Path(__file__).resolve().parents[1] / 'web/ota.js')], capture_output=True, text=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

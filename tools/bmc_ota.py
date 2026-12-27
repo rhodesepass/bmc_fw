@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import hashlib
 import http.client
+import importlib.util
 import json
 import getpass
 from urllib.parse import urlsplit
@@ -13,11 +14,15 @@ import time
 import zlib
 from pathlib import Path
 
+ESP_SPEC = importlib.util.spec_from_file_location("esp_ota", Path(__file__).with_name("esp_ota.py"))
+esp = importlib.util.module_from_spec(ESP_SPEC)
+ESP_SPEC.loader.exec_module(esp)
+
 MAGIC = 0x31555042
 UUID = '6e40000{}-b5a3-f393-e0a9-e50e24dcca9e'
 CONTROL, UPLOAD, STATUS = (UUID.format(n) for n in (4, 6, 7))
 TARGETS = {'boot': 1, 'rootfs': 2, 'opensbi': 3, 'verify': 5, 'bmc': 7}
-LIMITS = {1: 10 << 20, 2: 28 << 20, 3: 1 << 20, 5: 32 << 20, 7: 0x180000}
+LIMITS = {1: 10 << 20, 2: 28 << 20, 3: 1 << 20, 5: 32 << 20, 7: esp.LARGE_LIMIT}
 
 
 def frame(op, session, seq, offset=0, payload=b''):
@@ -52,8 +57,8 @@ def validate_image(data, target):
         raise ValueError('镜像为空或超出目标大小限制')
     if target == 2 and len(data) % (128 << 10):
         raise ValueError('rootfs UBI 镜像必须按 128 KiB 对齐')
-    if target == 7 and (len(data) < 288 or data[0] != 0xe9):
-        raise ValueError('bmc 必须是至少 288 字节、首字节为 0xe9 的 ESP app 镜像')
+    if target == 7:
+        esp.validate_image(data)
 
 
 def image_frames(data, target, session):
@@ -97,6 +102,10 @@ class Uploader:
                 raise RuntimeError(reply)
             await asyncio.sleep(.1)
         raise TimeoutError('控制命令回复超时')
+
+    async def check_bmc(self, data):
+        info = json.loads(await self.control('device-info'))
+        esp.validate_reported_target(data, info)
 
     async def bmc_staged(self):
         fields = (await self.control('ota-status')).split()
@@ -265,6 +274,10 @@ class HttpUploader(Uploader):
             raise RuntimeError('控制命令未确认：' + reply)
         return reply[3:].strip()
 
+    async def check_bmc(self, data):
+        info = json.loads(await self.request('GET', '/v1/bmc/firmware'))
+        esp.validate_reported_target(data, info)
+
     async def bmc_staged(self):
         info = json.loads(await self.request('GET', '/v1/bmc/firmware'))
         if not isinstance(info, dict) or type(info.get('staged')) is not bool or info.get('committed') is not False:
@@ -404,6 +417,7 @@ async def update_transaction(uploader, args, images):
         if await uploader.bmc_staged():
             raise RuntimeError('上轮 BMC 暂存未清除，停止更新')
     for data, target in bmc:
+        await uploader.check_bmc(data)
         reply = await uploader.control('ota-bmc')
         await uploader.wait_stage(3)
         session = await uploader.upload(data, target)

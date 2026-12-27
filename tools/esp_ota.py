@@ -11,6 +11,9 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlsplit, urlunsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
+LEGACY_LIMIT = 0x180000
+LARGE_LIMIT = 0x1e0000
+
 
 class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
@@ -34,8 +37,27 @@ def endpoint_and_token(url, environ=None):
 def validate_image(data):
     if len(data) < 288 or data[0] != 0xe9:
         raise ValueError('不是有效的 ESP app 镜像：至少 288 字节且首字节必须是 0xe9')
-    if len(data) > 0x180000:
-        raise ValueError('ESP app 镜像超过当前 1.5 MiB OTA 槽大小')
+    if len(data) > LARGE_LIMIT:
+        raise ValueError('ESP app 镜像超过最大 OTA 槽容量')
+    if data[288:296] == b'EPN-MIG2':
+        raise ValueError('过渡固件不能通过常规 OTA 安装')
+
+
+def validate_reported_target(data, info):
+    if not isinstance(info, dict) or info.get('bmc_migration', 0) != 0:
+        raise ValueError('BMC 状态无效或处于迁移中，停止更新')
+    # Earlier devices predate both fields. A partial reply is not a layout.
+    if 'bmc_layout' not in info and 'bmc_slot_size' not in info:
+        layout, size = 1, LEGACY_LIMIT
+    else:
+        layout, size = info.get('bmc_layout'), info.get('bmc_slot_size')
+        if (type(layout) is not int or type(size) is not int or
+                (layout, size) not in ((1, LEGACY_LIMIT), (2, LARGE_LIMIT))):
+            raise ValueError('BMC 分区布局与槽容量不匹配，停止更新')
+    if data[288:296] == b'EPN-MIG2' or (layout == 2 and data[288:296] != b'EPN-LAY2'):
+        raise ValueError('该 BMC 固件不能通过常规 OTA 安装在当前分区布局')
+    if len(data) > size:
+        raise ValueError('BMC 镜像超出设备 OTA 槽容量')
 
 
 def request_json(endpoint, token, data=None, timeout=120):
@@ -101,6 +123,8 @@ def main(argv=None):
         if args.firmware is not None:
             data = args.firmware.read_bytes()
             validate_image(data)
+            info = request_json(endpoint, token, timeout=args.timeout)
+            validate_reported_target(data, info)
             print(f'ESP app: {len(data)} 字节，SHA256={hashlib.sha256(data).hexdigest()}', flush=True)
             result = request_json(endpoint, token, data, args.timeout)
             if (result.get('status') != 'staged' or result.get('reboot') is not False

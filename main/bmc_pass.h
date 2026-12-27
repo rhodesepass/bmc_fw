@@ -53,6 +53,11 @@ bool bmc_pass_decode_adv(const uint8_t *adv_data, size_t adv_len,
                          uint8_t *frame_out, size_t frame_cap, size_t *frame_len_out);
 
 bool bmc_flight_mode(void);
+#ifdef EPASS_LAYOUT_MIGRATOR
+bool bmc_pass_migration_freeze(void);
+void bmc_pass_migration_release(void);
+void bmc_pass_migration_reset_rtc(void);
+#endif
 esp_err_t bmc_set_flight_mode(bool enabled);
 
 /* Initialize StreetPass state. In deep-sleep pocket wakeups (fast_wake=true),

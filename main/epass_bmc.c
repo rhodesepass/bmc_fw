@@ -6,6 +6,7 @@
 #include "bmc_sleep.h"
 #include "bmc_runtime.h"
 #include "bmc_ota.h"
+#include "bmc_layout.h"
 #include "board_pins.h"
 #include "driver/gpio.h"
 #include "esp_log.h"
@@ -105,6 +106,9 @@ void app_main(void)
         if (charger_err != ESP_OK)
             ESP_LOGE(TAG, "charger verification: %s", esp_err_to_name(charger_err));
         bmc_ota_poll();
+#ifdef EPASS_LAYOUT_MIGRATOR
+        bmc_migration_poll();
+#endif
         ESP_ERROR_CHECK(esp_task_wdt_reset());
 #if CONFIG_BMC_SPL_NAND
         spl_nand_stats_t boot;

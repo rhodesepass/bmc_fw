@@ -45,7 +45,7 @@ typedef struct {
     size_t content_len, offset;
     const uint8_t *body;
     const char *digest;
-    char status[64], response[256];
+    char status[64], response[800];
 } httpd_req_t;
 
 static esp_partition_t slots[] = {{0x10000, 16384, "ota_0"}, {0x50000, 16384, "ota_1"}};

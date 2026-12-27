@@ -32,7 +32,8 @@ class ClientTests(unittest.TestCase):
 
     def test_image_validation(self):
         ota.validate_image(b'\xe9' + bytes(287))
-        for data in (b'', b'\xe9', bytes(288), b'\xe9' + bytes(0x180000)):
+        for data in (b'', b'\xe9', bytes(288), b'\xe9' + bytes(0x1e0000),
+                     b'\xe9' + bytes(287) + b'EPN-MIG2'):
             with self.assertRaises(ValueError):
                 ota.validate_image(data)
 
@@ -95,6 +96,14 @@ class ClientTests(unittest.TestCase):
             request.assert_called_once_with('http://device/v1/bmc/firmware', 'secret', timeout=120)
             self.assertEqual(json.loads(output.getvalue()), {'version': 'v1'})
 
+    def test_large_image_never_sent_to_legacy_receiver(self):
+        app = (b"\xe9" + bytes(287) + b"EPN-LAY2").ljust(0x180001, b"\xff")
+        with patch.dict(ota.os.environ, {"BMC_TOKEN":"secret"}), patch.object(ota.Path,"read_bytes",return_value=app), \
+                patch.object(ota,"request_json", return_value={}) as request, \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(ota.main(["--url","http://device","--firmware","app.bin"]),1)
+            request.assert_called_once_with("http://device/v1/bmc/firmware","secret",timeout=120)
+
     def test_stage_ack_requires_all_fields(self):
         for reply, expected in (({'status': 'staged'}, 1),
                                 ({'status': 'committed', 'partition': 'ota_1', 'reboot': True}, 1),
@@ -106,7 +115,7 @@ class ClientTests(unittest.TestCase):
                     contextlib.redirect_stdout(io.StringIO()) as output, \
                     contextlib.redirect_stderr(io.StringIO()):
                 self.assertEqual(ota.main(['--url', 'http://device', '--firmware', 'app.bin']), expected)
-                self.assertEqual(request.call_count, 1)
+                self.assertEqual(request.call_count, 2)
                 command.assert_not_called()
                 self.assertEqual('已暂存至' in output.getvalue(), expected == 0)
                 if expected == 0:

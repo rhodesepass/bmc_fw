@@ -17,6 +17,9 @@ function(idf_build_get_property out key)
 endfunction()
 function(target_compile_definitions target scope)
     foreach(definition IN LISTS ARGN)
+        if(definition STREQUAL "EPASS_UNIFIED_SPL=1")
+            file(WRITE "${CMAKE_BINARY_DIR}/unified" "${definition}")
+        endif()
         if(definition MATCHES "^EPASS_SRGN_VERSION=")
             file(WRITE "${CMAKE_BINARY_DIR}/version" "${definition}")
         endif()
@@ -86,6 +89,16 @@ class ImagePathsTests(unittest.TestCase):
         build = self.configure("packages", rescue, f"-DEPASS_SRGNBOOT_IMAGE={other}")
         for name in ("falcon_spl", "d1s_recovery_spl"):
             self.assertEqual((build / name).read_text(), str(other))
+
+    def test_unified_spl(self):
+        self.rescue.unlink()
+        self.normal.write_bytes(bytes(48) + b"SC8S" + bytes(12))
+        self.configure("packages", error="SC8S srgnboot")
+        self.normal.write_bytes(self.normal.read_bytes() + b"RVB1")
+        build = self.configure("packages", f"-DEPASS_UOPBRIDGE_IMAGE={self.rescue}")
+        self.assertTrue((build / "unified").exists())
+        self.assertFalse((build / "d1s_recovery_spl").exists())
+        self.assertEqual((build / "falcon_spl").read_text(), str(self.normal))
 
     def test_recovery_source_and_toolchain(self):
         packages = self.root / "packages"

@@ -1,4 +1,5 @@
 #include "bmc_ota.h"
+#include "bmc_layout.h"
 #include "bmc_debug.h"
 #include "bmc_link.h"
 #include "esp_ota_ops.h"
@@ -22,7 +23,7 @@ static struct {
     psa_hash_operation_t hash;
     uint32_t total, received;
     uint8_t expected[32];
-    uint8_t prefix[sizeof(esp_image_header_t) + sizeof(esp_image_segment_header_t) + sizeof(esp_app_desc_t)];
+    uint8_t prefix[sizeof(esp_image_header_t) + sizeof(esp_image_segment_header_t) + sizeof(esp_app_desc_t) + 8];
     size_t prefix_used;
     bool active, opened, staged, committed;
 } stage;
@@ -96,7 +97,11 @@ esp_err_t bmc_ota_stage_write(const uint8_t *data, size_t size)
         memcpy(&image, stage.prefix, sizeof(image));
         memcpy(&app, stage.prefix + sizeof(image) + sizeof(esp_image_segment_header_t), sizeof(app));
         err = ESP_ERR_INVALID_ARG;
-        if (image.magic != ESP_IMAGE_HEADER_MAGIC || image.chip_id != CONFIG_IDF_FIRMWARE_CHIP_ID ||
+        const uint8_t *tag = stage.prefix + sizeof(stage.prefix) - 8;
+        unsigned layout = bmc_layout_id();
+        if (!layout || (layout == 2 && memcmp(tag, BMC_LAYOUT_TAG, 8)) ||
+            (layout == 1 && stage.partition->size > BMC_LEGACY_SLOT_BYTES) ||
+            image.magic != ESP_IMAGE_HEADER_MAGIC || image.chip_id != CONFIG_IDF_FIRMWARE_CHIP_ID ||
             app.magic_word != ESP_APP_DESC_MAGIC_WORD ||
             memcmp(app.project_name, esp_app_get_description()->project_name, sizeof(app.project_name))) goto failed;
         err = esp_ota_begin(stage.partition, OTA_WITH_SEQUENTIAL_WRITES, &stage.handle);
@@ -255,8 +260,10 @@ static esp_err_t info(httpd_req_t *req)
         xSemaphoreGive(ota_lock);
     }
     snprintf(json, sizeof(json), "{\"running_partition\":\"%s\",\"boot_partition\":\"%s\","
+             "\"bmc_layout\":%u,\"bmc_slot_size\":%lu,\"bmc_migration\":%u,"
              "\"version\":\"%s\",\"project\":\"%s\",\"staged\":%s,\"committed\":%s,\"reboot_pending\":%s}",
-             running_name, boot_name, version, project, staged ? "true" : "false",
+             running_name, boot_name, bmc_layout_id(), (unsigned long)bmc_layout_slot_size(),
+             bmc_layout_bridge(), version, project, staged ? "true" : "false",
              committed ? "true" : "false", reboot_pending ? "true" : "false");
     return reply(req, "200 OK", json);
 }
@@ -271,7 +278,7 @@ esp_err_t bmc_ota_http(httpd_req_t *req, uint32_t epoch, uint8_t buffer[4096])
     if (!partition || !running || !boot || partition->address == running->address ||
         boot->address != running->address)
         return reply(req, "409 Conflict", "{\"error\":\"slot_unavailable\"}");
-    const size_t prefix_size = sizeof(esp_image_header_t) + sizeof(esp_image_segment_header_t) + sizeof(esp_app_desc_t);
+    const size_t prefix_size = sizeof(stage.prefix);
     if (req->content_len < prefix_size || req->content_len > partition->size)
         return reply(req, "413 Payload Too Large", "{\"error\":\"image_size\"}");
     char hash_text[65];

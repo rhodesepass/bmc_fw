@@ -24,10 +24,11 @@ class BootLogoTests(unittest.TestCase):
             self.assertEqual(gzip.decompress(data), raw)
             (work / "data.gz").write_bytes(data)
             exe = work / "test"
-            subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-I", work, "-I", tests,
-                            tests / "boot_logo_host.c", tests.parent / "main/puff/puff.c",
-                            "-lz", "-o", exe], check=True)
             wrong = bytearray(gzip.compress(bytes(1024 + 720 * 1280), mtime=0))
             wrong[-4:] = struct.pack("<I", len(raw))
             (work / "wrong.gz").write_bytes(wrong)
-            subprocess.run([exe, work / "data.gz", work / "wrong.gz"], check=True)
+            for options in ([], ["-DEPASS_UNIFIED_SPL=1"]):
+                subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-I", work, "-I", tests,
+                                *options, tests / "boot_logo_host.c", tests.parent / "main/puff/puff.c",
+                                "-lz", "-o", exe], check=True)
+                subprocess.run([exe, work / "data.gz", work / "wrong.gz"], check=True)

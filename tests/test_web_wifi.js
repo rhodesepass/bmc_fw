@@ -14,9 +14,15 @@ assert(cleared);assert(el('wifiSetup').hidden);assert.equal(el('start').disabled
 const fileOf=size=>({size,arrayBuffer:async()=>new Uint8Array(size).buffer});
 for(const size of [0,1,3,4,5,63487,63488,63489,63492]) await assert.rejects(context.api.load(fileOf(size),6));
 await assert.rejects(context.api.load(fileOf(4),7));
-const bmcFile=size=>({size,arrayBuffer:async()=>{const bytes=new Uint8Array(size);bytes[0]=0xe9;return bytes.buffer;}});
+const bmcFile=(size,tag='')=>({size,arrayBuffer:async()=>{
+  const bytes=new Uint8Array(size);bytes[0]=0xe9;
+  if(tag) bytes.set(new TextEncoder().encode(tag),288);
+  return bytes.buffer;
+}});
 for(const size of [288,1536<<10]) assert.equal((await context.api.load(bmcFile(size),7)).data.length,size);
 for(const size of [287,(1536<<10)+1]) await assert.rejects(context.api.load(bmcFile(size),7));
+await assert.rejects(context.api.load(bmcFile(0x1e0001,'EPN-LAY2'),7));
+await assert.rejects(context.api.load(bmcFile(4096,'EPN-MIG2'),7),/不兼容/);
 await assert.rejects(context.api.load(fileOf(288),7));
 for(const count of [0,1,3,55,56,63,64,65,1000,131072]){const bytes=Uint8Array.from({length:count},(_,i)=>i%251);assert.equal(Buffer.from(await context.api.sha256(bytes)).toString('hex'),crypto.createHash('sha256').update(bytes).digest('hex'));}
 httpReply=ack(42,2,3);await context.api.send(context.api.frame(11,42,2,0,Uint8Array.from([1,2,3])));
@@ -55,9 +61,15 @@ function setupUpdate(target,extra={}) {
   for(const id of ['extraBoot','extraRootfs','extraOpensbi','extraBmc']) el(id).files=extra[id]?[extra[id]]:[];
 }
 let updateEvents=[],updateStage=0,updateTarget=0,failTarget=0;
+let bmcInfo={staged:false,committed:false}, probesBmc=0;
 context.fetch=async(url,options)=>{
   let reply;
-  if(url==='/v1/control') {const command=options.body;updateEvents.push(command);if(command==='ota-bmc')updateStage=3;if(command==='ota')updateStage=2;reply=new TextEncoder().encode('OK '+command).buffer;}
+  if(url==='/v1/bmc/firmware') {
+    assert.equal(options.method,'GET');probesBmc++;
+    if(bmcInfo===undefined) return {ok:false,status:503};
+    reply=new TextEncoder().encode(JSON.stringify(bmcInfo)).buffer;
+  }
+  else if(url==='/v1/control') {const command=options.body;updateEvents.push(command);if(command==='ota-bmc')updateStage=3;if(command==='ota')updateStage=2;reply=new TextEncoder().encode('OK '+command).buffer;}
   else if(url==='/v1/status') reply=ack(0,0,0,0,0,updateStage);
   else if(url==='/v1/capabilities') reply=new TextEncoder().encode('{}').buffer;
   else {const view=new DataView(options.body.buffer,options.body.byteLength-2052),op=view.getUint32(4,true),consumed=view.getUint32(16,true)+(op===11?view.getUint32(20,true):0);
@@ -68,11 +80,30 @@ context.fetch=async(url,options)=>{
   return{ok:true,arrayBuffer:async()=>reply};
 };
 setupUpdate(7);await el('start').onclick();
+assert.equal(probesBmc,1);
 assert.deepEqual(updateEvents,['ota-bmc','target7','end7','ota-finish']);assert.equal(el('boot').disabled,false);assert(el('notice').textContent.includes('尚未重启'));
 await el('boot').onclick();assert.equal(updateEvents.at(-1),'ota-reboot');
 updateEvents=[];setupUpdate(1,{extraBmc:bmcFile(288)});await el('start').onclick();
 assert.deepEqual(updateEvents,['ota-bmc','target7','end7','ota','target1','end1','ota-finish']);await el('boot').onclick();assert.equal(updateEvents.at(-1),'ota-reboot');
 updateEvents=[];setupUpdate(1);await el('start').onclick();await el('boot').onclick();assert.equal(updateEvents.at(-1),'boot');
+const small={bmc_layout:1,bmc_slot_size:0x180000}, large={bmc_layout:2,bmc_slot_size:0x1e0000,bmc_migration:0};
+for(const [info,file] of [[{},bmcFile(0x180001,'EPN-LAY2')],[small,bmcFile(0x180001,'EPN-LAY2')],
+  [large,bmcFile(4096)],[large,bmcFile(4096,'EPN-MIG2')],[small,bmcFile(4096,'EPN-MIG2')],
+  ...[null,[],undefined,{bmc_layout:0,bmc_slot_size:0x180000},{bmc_layout:2},{bmc_slot_size:0x180000},
+    {...large,bmc_slot_size:0x180000},{...small,bmc_slot_size:0x1e0000},{...large,bmc_layout:'2'},
+    {...large,bmc_migration:1},{...large,committed:true}].map(info=>[info,bmcFile(4096,'EPN-LAY2')])]) {
+  bmcInfo=info;updateEvents=[];setupUpdate(1,{extraBmc:file});
+  await el('start').onclick();
+  assert.deepEqual(updateEvents,[]);assert.equal(el('boot').disabled,true);
+  assert.match(el('notice').textContent,/更新未完成/);
+}
+for(const [info,size] of [[{},0x180000],[small,0x180000],[large,0x1e0000]]) {
+  bmcInfo=info;updateEvents=[];setupUpdate(7);el('file').files=[bmcFile(size,'EPN-LAY2')];
+  await el('start').onclick();
+  assert.deepEqual(updateEvents,['ota-bmc','target7','end7','ota-finish']);
+  assert.equal(el('durable').value,size);assert.equal(el('boot').disabled,false);
+}
+bmcInfo={staged:false,committed:false};
 for(const [target,extras] of [[7,{extraBmc:bmcFile(288)}],[5,{extraBmc:bmcFile(288)}],[6,{}]]) {
   updateEvents=[];setupUpdate(target,extras);await el('start').onclick();assert.deepEqual(updateEvents,[]);assert.equal(el('boot').disabled,true);
 }

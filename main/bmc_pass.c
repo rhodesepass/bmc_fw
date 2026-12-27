@@ -724,9 +724,38 @@ esp_err_t bmc_set_flight_mode(bool enabled)
     return err;
 }
 
+static bool migrating;
+
+#ifdef EPASS_LAYOUT_MIGRATOR
+bool bmc_pass_migration_freeze(void)
+{
+    if (!pass_initialized || !pass_lock) return false;
+    lock_pass();
+    bool ready = !migrating && !rtc_state.pending_clear && storage_ready_locked() &&
+                 !rtc_state.arena_records && !rtc_state.flash_records &&
+                 rtc_state.flash_tail_seq == rtc_state.flash_head_seq;
+    if (ready) migrating = true;
+    unlock_pass();
+    return ready;
+}
+
+void bmc_pass_migration_release(void)
+{
+    lock_pass();
+    migrating = false;
+    unlock_pass();
+}
+
+void bmc_pass_migration_reset_rtc(void)
+{
+    /* Slot indices in retained RAM belong to the 96-page ring. */
+    rtc_state.magic = 0;
+}
+#endif
+
 static bool pass_enabled_locked(void)
 {
-    return !rtc_state.pending_clear && rtc_state.activation == PASS_ENABLED &&
+    return !migrating && !rtc_state.pending_clear && rtc_state.activation == PASS_ENABLED &&
            rtc_state.own_len >= BMC_PASS_MIN_FRAME && !rtc_state.flight;
 }
 
